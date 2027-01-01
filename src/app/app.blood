@@ -85,6 +85,8 @@ pub struct App {
 }
 
 priv const SECOND: u64 = 1_000_000_000
+/// Someone not in a room yet is told about a longer wait than this.
+priv const PATIENCE: u64 = 5 * SECOND
 priv const ANY_ROOM: str = "00000000000000000000000000"
 const MAX_ENTRIES: u64 = 200
 
@@ -274,7 +276,11 @@ priv fn App.sync(mut a: App, line: client.Line, mut cmds: ui.Cmds<Msg>) needs { 
             a.leave(line)
             return
         },
-        .Joining => {},
+        .Joining => if !v.inside && v.session.asks_at() is .Some(at) && at > now + PATIENCE {
+            a.form.problem = explain(.TryLater { seconds: (at - now) / SECOND })
+            a.leave(line)
+            return
+        },
     }
     a.visit = .Some(move v)
 }
@@ -283,7 +289,7 @@ fn explain(why: core.Refusal) -> str {
     match why {
         .Protocol => "This server needs a different version of NoteFlow.",
         .WrongRoomOrPassword => "No such room, or the password is wrong.",
-        .TryLater { seconds } => "The server is busy. Try again in $seconds seconds.",
+        .TryLater { seconds } => if seconds < 100 { "Too many tries. Try again in $seconds seconds." } else { "Too many tries. Try again in ${seconds / 60 + 1} minutes." },
         .BadRoomName => "The server does not accept that room name.",
         .BadPassword => "The server does not accept that password.",
         .BadDisplayName => "The server does not accept that display name.",

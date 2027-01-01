@@ -84,6 +84,9 @@ priv fn start(move goal: Goal, room: str, password: str, name: str) -> Session {
     }
 }
 
+/// When it asks again, if the server said to come back later.
+pub fn Session.asks_at(s: Session) -> Option<u64> { s.ask_at }
+
 pub fn Session.status(s: Session) -> Status { s.status }
 /// The ID of the room. Empty until a new room has been created.
 pub fn Session.room(s: Session) -> view str from { s } { s.room }

@@ -1,0 +1,198 @@
+/// Puts a running server under load with the app's own client code: rooms full of people who all
+/// type into one file. Reports how long edits take to be saved, and checks that everyone in a room
+/// ends with the same text.
+namespace load
+
+priv const SECOND: u64 = 1_000_000_000
+priv const MS: u64 = 1_000_000
+
+@derive(cli.Command)
+priv struct Cli {
+    @cli.Command(default: "ws://127.0.0.1:8080", value_name: "ADDRESS", help: "the server") server: str,
+    @cli.Command(default: "5", value_name: "N", help: "how many rooms. The server makes 5 at once for one address, then one every 10 minutes") rooms: u64,
+    @cli.Command(default: "10", value_name: "N", help: "how many people in each room") people: u64,
+    @cli.Command(default: "20", value_name: "SECONDS", help: "how long they type") seconds: u64,
+    @cli.Command(default: "200", value_name: "MS", help: "time between one person's keys") pause: u64,
+    @cli.Command(default: "20000", value_name: "BYTES", help: "how large the file is at first") size: u64,
+}
+
+priv linear struct Person {
+    session: client.Session
+    link: client.Link
+    url: core.RoomUrl
+    next: u64 = 0
+    /// When the oldest unsaved edit was made.
+    since: Option<u64> = .None
+    lost: u64 = 0
+}
+
+priv struct Tally {
+    waits: Vec<u64> = []
+    edits: u64 = 0
+    /// The longest time this tool took to go round everyone, which the waits include.
+    slowest_round: u64 = 0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live } {
+        try {
+            let o = cli.parse<Cli>(std.os.args())?
+            let url: Option<core.RoomUrl> = try core.RoomUrl.parse("${o.server}/r/00000000000000000000000000")
+            let .Some(u) = url else {
+                std.sys.Stdio.eprintln("--server needs an address such as ws://127.0.0.1:8080")
+                return 2
+            }
+            if run(o, u)? { 0 } else { 1 }
+        } catch {
+            cli.Usage { message, code, .. } => {
+                std.sys.Stdio.eprintln(message)
+                code
+            },
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("network: $kind")
+                1
+            },
+        }
+    }
+}
+
+priv fn run(o: Cli, url: core.RoomUrl) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, tls.Tls } fails { std.sys.IoError } {
+    let all = Vec.new_linear<Person>()
+    defer all.drain_with { move p => p.leave() }
+    let tally = Tally {}
+    for r in 0..o.rooms {
+        all.push_linear(Person { session: client.Session.create("Room $r", "password", "person 0"), link: client.Link.new()?, url: url.clone() })
+    }
+    let begun = std.sys.Clock.now()
+    if !go(mut all, mut tally, 60, { p => p.session.status() is .Online })? { return say("the rooms were not made in time") }
+    say_time("rooms made", begun)
+    let line = "the quick brown fox jumps over the lazy dog\n"
+    for r in 0..o.rooms { let _ = all[r].session.add_file("shared.txt", line.repeat(o.size / line.len() + 1)) }
+    begun = std.sys.Clock.now()
+    for i in o.rooms..o.rooms * o.people {
+        let room = all[i % o.rooms].session.room().to_owned()
+        all.push_linear(Person { session: client.Session.join(room, "password", "person $i"), link: client.Link.new()?, url: url.clone() })
+    }
+    if !go(mut all, mut tally, 60, { p => p.session.status() is .Online && p.session.files().len() == 1 })? { return say("not everyone got in") }
+    for i in 0..all.len() { all[i].session.open(all[i].session.files()[0].id) }
+    if !go(mut all, mut tally, 60, { p => p.session.text(p.session.files()[0].id).is_some() })? { return say("not everyone got the file") }
+    say_time("everyone in, with the file open", begun)
+
+    tally = Tally {}
+    let now = std.sys.Clock.now()
+    let until = now + o.seconds * SECOND
+    // Spread out, as people are.
+    for i in 0..all.len() { all[i].next = now + o.pause * MS * i / all.len() }
+    while std.sys.Clock.now() < until { round(mut all, mut tally, o.pause * MS)? }
+    begun = std.sys.Clock.now()
+    if !go(mut all, mut tally, 60, { p => p.session.is_saved() })? { return say("not everything was saved") }
+    say_time("the rest saved after the last key", begun)
+    // What was saved last may still be on its way to the others.
+    let same = false
+    for _ in 0..500 {
+        round(mut all, mut tally, 0)?
+        same = true
+        for i in o.rooms..all.len() {
+            let a = all[i % o.rooms].session.text(all[i].session.files()[0].id)
+            if a != all[i].session.text(all[i].session.files()[0].id) { same = false }
+        }
+        if same { break }
+        std.time.sleep(std.time.millis(10))
+    }
+    let losses: u64 = 0
+    for i in 0..all.len() { losses += all[i].lost }
+    tally.waits.sort()
+    let n = tally.waits.len()
+    if n == 0 { return say("nobody typed") }
+    let ms = tally.waits[n / 2] / MS
+    let _ = say("${tally.edits} edits, ${tally.edits / std.num.max(o.seconds, 1)} a second, from ${all.len()} people in ${o.rooms} rooms")
+    let _ = say("saved after: half within $ms ms, 99% within ${tally.waits[n * 99 / 100] / MS} ms, slowest ${tally.waits[n - 1] / MS} ms")
+    let _ = say("this tool's slowest round: ${tally.slowest_round / MS} ms, connections lost: $losses")
+    let _ = say(if same { "everyone in each room has the same text" } else { "TEXTS DIFFER" })
+    same && losses == 0
+}
+
+/// Prints, and returns false for the use of whoever gives up.
+priv fn say(text: str) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+    false
+}
+
+priv fn say_time(what: str, since: u64) needs { std.sys.Stdio, std.sys.Clock } { let _ = say("$what: ${(std.sys.Clock.now() - since) / MS} ms") }
+
+/// Lets everyone hear and be heard until `done` holds for all, without anyone typing.
+priv fn go(mut all: Vec<Person>, mut tally: Tally, seconds: u64, done: Person -> bool) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { std.sys.IoError } {
+    let by = std.sys.Clock.now() + seconds * SECOND
+    while std.sys.Clock.now() < by {
+        round(mut all, mut tally, 0)?
+        let ready = true
+        for i in 0..all.len() { if !done(all[i]) { ready = false } }
+        if ready { return true }
+    }
+    false
+}
+
+/// One look at everyone. They type when `pause` is not 0.
+priv fn round(mut all: Vec<Person>, mut tally: Tally, pause: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { std.sys.IoError } {
+    let begun = std.sys.Clock.now()
+    for i in 0..all.len() { all[i].turn(mut tally, pause)? }
+    let took = std.sys.Clock.now() - begun
+    tally.slowest_round = std.num.max(tally.slowest_round, took)
+    if took < MS { std.time.sleep(std.time.millis(1)) }
+}
+
+priv fn Person.turn(mut p: Person, mut tally: Tally, pause: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    p.session.tick(now)
+    if pause > 0 && now >= p.next { p.press_key(mut tally, now, pause) }
+    let events: Vec<client.Event> = []
+    p.link.turn(0, mut events)?
+    for e in events {
+        match e {
+            .Open => p.session.connected(),
+            .Text { text } => p.session.heard(text, now),
+            .Lost => {
+                p.lost += 1
+                p.session.lost(now)
+            },
+        }
+    }
+    for d in p.session.take_work() {
+        match d {
+            .Connect => p.link.connect(p.url),
+            .Send { text } => p.link.send(text),
+            .Disconnect => {
+                p.link.hang_up()
+                p.lost += 1
+                p.session.lost(now)
+            },
+        }
+    }
+    let _ = p.session.take_news()
+    if p.since is .Some(t) && p.session.is_saved() {
+        tally.waits.push(std.sys.Clock.now() - t)
+        p.since = .None
+    }
+}
+
+priv fn Person.press_key(mut p: Person, mut tally: Tally, now: u64, pause: u64) {
+    p.next = now + pause
+    let file = p.session.files()[0].id
+    let .Some(text) = p.session.text(file) else { return }
+    // Each at their own place, which moves as the others type.
+    let at = (now / MS * 7_919) % (text.len() + 1)
+    let edit: Option<core.Edit> = try core.Edit.new(text.len(), [core.Splice { at, delete: 0, insert: "x" }])
+    if edit is .Some(e) && p.session.edit(file, e) {
+        tally.edits += 1
+        if p.since.is_none() { p.since = .Some(now) }
+    }
+}
+
+priv fn Person.leave(move p: Person) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let Person { session: _, link, url: _, next: _, since: _, lost: _ } = move p
+    link.close()
+}
