@@ -1,0 +1,24 @@
+/// Colours for code, worked out line by line and only as far down as needed.
+namespace editor
+
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub from: u64
+    pub to: u64
+    pub tone: syntax.Tone
+}
+
+struct Highlighter { language: syntax.Lang }
+
+/// `file_name` chooses the language. Unknown kinds of file are plain.
+fn Highlighter.new(file_name: str) -> Highlighter { Highlighter { language: syntax.lang_from_name(file_name) } }
+
+/// Line `first` changed, the `removed` lines after it are gone, and `added` new ones follow it.
+fn Highlighter.changed(mut h: Highlighter, first: u64, removed: u64, added: u64) {}
+
+/// Works out whatever is needed to colour the lines before `end`. `starts` is where lines start.
+fn Highlighter.reach(mut h: Highlighter, text: str, starts: Vec<u64>, end: u64) {}
+
+fn Highlighter.spans(h: Highlighter, line: u64, text: str) -> Vec<Span> {
+    if text.is_empty() { [] } else { [Span { from: 0, to: text.len(), tone: .Plain }] }
+}

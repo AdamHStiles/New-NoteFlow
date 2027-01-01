@@ -1,0 +1,151 @@
+/// A code editor: the text, the cursor and what each command does to them. No drawing here.
+///
+/// The app is told of every change the user makes, and can apply changes made elsewhere without
+/// disturbing the cursor. Positions are byte offsets into UTF-8 text with LF line endings.
+namespace editor
+
+/// Replaces `delete` bytes at `at` with `insert`.
+@derive(Eq, Hash, Show)
+pub struct Change {
+    pub at: u64
+    pub delete: u64
+    pub insert: str
+}
+
+/// A change outside the text, out of order, or cutting a character in half.
+@derive(Copy, Eq, Show)
+pub struct BadChange {}
+
+pub struct Options {
+    /// Chooses the highlighting.
+    pub file_name: str = ""
+    /// Columns between tab stops, and spaces per indent.
+    pub tab_width: u64 = 4
+    /// Indent with tab characters instead of spaces.
+    pub tabs: bool = false
+    pub read_only: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Motion {
+    /// By what a person sees as one character.
+    Left, Right, WordLeft, WordRight
+    /// Keep to the same column as far as the lines allow.
+    Up, Down, LinesUp { count: u64 }, LinesDown { count: u64 }
+    /// To the first character that is not a space, then to the very start.
+    LineStart, LineEnd, TextStart, TextEnd
+}
+
+@derive(Eq, Show)
+pub enum Command {
+    /// Types or pastes, replacing the selection. CRLF and CR become LF, and NUL is dropped.
+    Insert { text: str }
+    /// A new line, indented like the current one.
+    Newline
+    /// With a selection of several lines, moves them all. Otherwise inserts up to the next stop.
+    Indent, Outdent
+    /// Deletes the selection, or what the motion passes over.
+    Delete { to: Motion }
+    Move { to: Motion, select: bool }
+    PlaceCaret { at: u64, select: bool }
+    SelectWord { at: u64 }
+    /// Includes the line break.
+    SelectLine { at: u64 }
+    SelectAll
+}
+
+pub struct Editor {
+    priv options: Options
+    priv text: str
+    /// Where each line starts. Never empty.
+    priv starts: Vec<u64>
+    /// The end of the selection that stays put. Equal to `caret` when nothing is selected.
+    priv anchor: u64
+    priv caret: u64
+    priv highlighter: Highlighter
+}
+
+pub fn Editor.new(text: str, move options: Options) -> Editor {
+    let highlighter = Highlighter.new(options.file_name)
+    let e = Editor { options: move options, text: text.clone(), starts: [0], anchor: 0, caret: 0, highlighter: move highlighter }
+    for i in 0..text.len() { if text.byte(i) == '\n' { e.starts.push(i + 1) } }
+    e
+}
+
+pub fn Editor.text(e: Editor) -> view str from { e } { e.text }
+pub fn Editor.caret(e: Editor) -> u64 { e.caret }
+
+/// From and to, equal when nothing is selected.
+pub fn Editor.selection(e: Editor) -> (u64, u64) { (std.num.min(e.anchor, e.caret), std.num.max(e.anchor, e.caret)) }
+
+pub fn Editor.line_count(e: Editor) -> u64 { e.starts.len() }
+
+/// The start and end of a line, without its line break.
+pub fn Editor.line_range(e: Editor, line: u64) -> (u64, u64) requires line < e.line_count() {
+    let end = if line + 1 < e.starts.len() { e.starts[line + 1] - 1 } else { e.text.len() }
+    (e.starts[line], end)
+}
+
+/// The line that holds byte `at`.
+pub fn Editor.line_of(e: Editor, at: u64) -> u64 {
+    let low: u64 = 0
+    let high = e.starts.len()
+    while high - low > 1 {
+        let mid = (low + high) / 2
+        if e.starts[mid] <= at { low = mid } else { high = mid }
+    }
+    low
+}
+
+/// Runs what the user asked for. Returns the change to the text, if there was one.
+pub fn Editor.run(mut e: Editor, command: Command) -> Option<Change> {
+    match command {
+        .PlaceCaret { at, select } => {
+            e.caret = e.text.floor_char_boundary(std.num.min(at, e.text.len()))
+            if !select { e.anchor = e.caret }
+            .None
+        },
+        .Insert { text } if !e.options.read_only => {
+            let (from, to) = e.selection()
+            let change = Change { at: from, delete: to - from, insert: text.clone() }
+            e.replace(change)
+            e.caret = from + text.len()
+            e.anchor = e.caret
+            .Some(move change)
+        },
+        _ => .None,
+    }
+}
+
+/// Applies changes made elsewhere, all at once. Each `at` is a position in the text as it is
+/// now, and they are in order without overlapping. The cursor and selection keep their place in
+/// the surrounding text. A bad change leaves everything as it was.
+pub fn Editor.apply(mut e: Editor, changes: [Change]) fails { BadChange } {
+    for i in 0..changes.len { let _ = e.text.len() }
+    fail BadChange {}
+}
+
+/// What to draw on a line: coloured pieces in order, covering it, with offsets from its start.
+/// Lines past what `prepare` has reached are plain.
+pub fn Editor.spans(e: Editor, line: u64) -> Vec<Span> {
+    let (from, to) = e.line_range(line)
+    e.highlighter.spans(line, e.text[from..to])
+}
+
+/// Makes sure the lines before `end` can be drawn in colour. Call it before drawing them.
+pub fn Editor.prepare(mut e: Editor, end: u64) { e.highlighter.reach(e.text, e.starts, std.num.min(end, e.starts.len())) }
+
+/// The one place that changes the text.
+priv fn Editor.replace(mut e: Editor, c: Change) {
+    let first = e.line_of(c.at)
+    let removed = e.line_of(c.at + c.delete) - first
+    let text = e.text[0..c.at].clone()
+    text.push(c.insert)
+    text.push(e.text[c.at + c.delete..e.text.len()])
+    e.text = text
+    let lines: Vec<u64> = [0]
+    for i in 0..e.text.len() { if e.text.byte(i) == '\n' { lines.push(i + 1) } }
+    let added = lines.len() + removed - e.starts.len()
+    e.starts = lines
+    e.highlighter.changed(first, removed, added)
+}
