@@ -2,8 +2,11 @@
 """See and drive one X11 window, found by its title. Touches no other window and not the real mouse.
 
   xwin.py TITLE shot OUT.png
-  xwin.py TITLE click X Y        (pixels from the window's top left)
-  xwin.py TITLE scroll X Y N    (N wheel notches at X Y; positive scrolls down)
+  xwin.py TITLE click X Y [N] [ctrl] [shift]  (pixels from the window's top left; N clicks in a row)
+  xwin.py TITLE down X Y         (press and hold the left button; then `motion`, then `up`)
+  xwin.py TITLE motion X Y       (move with the left button held; X and Y may be outside)
+  xwin.py TITLE up X Y
+  xwin.py TITLE scroll X Y N [shift]  (N wheel notches at X Y; positive scrolls down)
   xwin.py TITLE type TEXT
   xwin.py TITLE key NAME [ctrl] [shift]   (X11 key names: Return, BackSpace, Left, z)
 
@@ -105,16 +108,29 @@ def main():
         print(f"saved {args[0]} {i.w}x{i.h}")
     elif verb == "click":
         x, y = int(args[0]), int(args[1])
+        rest = args[2:]
+        count = int(rest.pop(0)) if rest and rest[0].isdigit() else 1
+        state = sum({"ctrl": CTRL, "shift": SHIFT}[m] for m in rest)
+        send(d, w, 6, 64, x, y, state)
+        for _ in range(count):
+            send(d, w, 4, 4, x, y, state, 1)
+            send(d, w, 5, 8, x, y, state | BUTTON1, 1)
+    elif verb == "down":
+        x, y = int(args[0]), int(args[1])
         send(d, w, 6, 64, x, y)
         send(d, w, 4, 4, x, y, 0, 1)
-        send(d, w, 5, 8, x, y, BUTTON1, 1)
+    elif verb == "motion":
+        send(d, w, 6, 64, int(args[0]), int(args[1]), BUTTON1)
+    elif verb == "up":
+        send(d, w, 5, 8, int(args[0]), int(args[1]), BUTTON1, 1)
     elif verb == "scroll":
         x, y, n = int(args[0]), int(args[1]), int(args[2])
-        send(d, w, 6, 64, x, y)
+        state = SHIFT if "shift" in args[3:] else 0
+        send(d, w, 6, 64, x, y, state)
         for _ in range(abs(n)):
             button = 5 if n > 0 else 4
-            send(d, w, 4, 4, x, y, 0, button)
-            send(d, w, 5, 8, x, y, 0, button)
+            send(d, w, 4, 4, x, y, state, button)
+            send(d, w, 5, 8, x, y, state, button)
     elif verb == "type":
         for ch in args[0]:
             press(d, w, 0xFF0D if ch == "\n" else ord(ch) if ord(ch) < 256 else 0x1000000 + ord(ch))

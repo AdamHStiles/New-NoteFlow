@@ -1,0 +1,466 @@
+/// The editor on screen: where it is scrolled to, and what the keyboard and mouse do to it.
+namespace editor
+
+/// System clipboard of a window.
+pub struct Clipboard {
+    priv window: u64
+    /// Holds the text when there is no window.
+    priv held: str = ""
+}
+
+/// `window` is a `ui` host handle, as from `ui.app.Runner.window_handle`. With 0, copied text
+/// stays inside this value.
+pub fn Clipboard.new(window: u64) -> Clipboard { Clipboard { window } }
+
+pub fn Clipboard.read(c: Clipboard) -> Option<str> needs { ui.WindowHost } {
+    if c.window != 0 { return ui.engine.host_clipboard_read(c.window) }
+    if c.held.is_empty() { .None } else { .Some(c.held.clone()) }
+}
+
+pub fn Clipboard.write(mut c: Clipboard, text: str) -> bool needs { ui.WindowHost } {
+    if c.window != 0 { return ui.engine.host_clipboard_write(c.window, text) }
+    c.held = text.clone()
+    true
+}
+
+/// The size of the editor and of its character cells when something happened.
+@derive(Copy, Eq, Show)
+pub struct Viewport {
+    pub w: f32
+    pub h: f32
+    pub cell_w: f32
+    pub line_h: f32
+    pub window_w: f32 = 0.0
+    pub window_h: f32 = 0.0
+}
+
+/// What happened to the editor on screen. The app passes it to `Pane.update`.
+pub enum Msg {
+    Input { kind: ui.InputKind, x: f32, y: f32, mods: ui.Mods, view: Viewport }
+    /// A tick while a drag is held outside the editor.
+    Autoscroll
+}
+
+/// What the app needs to know after `Pane.update`.
+@derive(Eq, Show)
+pub enum Reply {
+    Quiet
+    /// The user changed the text.
+    Changed { change: Change }
+    Undo
+    Redo
+}
+
+@derive(Copy, Eq, Show)
+enum Unit { Char, Word, Line }
+
+@derive(Copy)
+enum Drag {
+    None
+    /// `from..to` is what the press selected.
+    Text { unit: Unit, from: u64, to: u64 }
+    /// `grab` is where in the thumb it is held.
+    Bar { grab: f32 }
+}
+
+/// An `Editor` with its place on screen. Keep one in the app's state for each editor shown.
+pub struct Pane {
+    pub editor: Editor
+    /// First line and first column on screen.
+    priv top: u64 = 0
+    priv left: u64 = 0
+    priv view: Option<Viewport> = .None
+    priv focused: bool = false
+    priv drag: Drag = .None
+    /// Where a drag was last seen.
+    priv x: f32 = 0.0
+    priv y: f32 = 0.0
+    priv ticking: bool = false
+    /// Escape was pressed, so the next Tab moves focus.
+    priv leaving: bool = false
+    /// Parts of a line and column the wheel has moved.
+    priv wheel_x: f32 = 0.0
+    priv wheel_y: f32 = 0.0
+}
+
+/// Lines coloured ahead before the size is known.
+const FIRST_LINES: u64 = 200
+
+pub fn Pane.new(move editor: Editor) -> Pane {
+    let p = Pane { editor: move editor }
+    p.colour()
+    p
+}
+
+pub fn Pane.top_line(p: Pane) -> u64 { p.top }
+
+pub fn Pane.left_column(p: Pane) -> u64 { p.left }
+
+pub fn Pane.focused(p: Pane) -> bool { p.focused }
+
+/// Scrolls just enough to show the cursor.
+pub fn Pane.reveal(mut p: Pane) {
+    if p.view is .Some(view) {
+        let layout = Layout.of(view, p.editor.line_count())
+        let line = p.editor.line_of(p.editor.caret())
+        let column = p.editor.column_of(p.editor.caret())
+        if line < p.top { p.top = line } else if line >= p.top + layout.rows { p.top = line + 1 - layout.rows }
+        if column < p.left {
+            p.left = column - std.num.min(column, 4)
+        } else if column >= p.left + layout.cols {
+            p.left = column + 1 - layout.cols + std.num.min(layout.cols / 4, 4)
+        }
+    }
+    p.colour()
+}
+
+/// `Editor.apply`, keeping the lines on screen where they are.
+pub fn Pane.apply(mut p: Pane, changes: [Change]) fails { BadChange } {
+    let top = p.editor.line_range(std.num.min(p.top, p.editor.line_count() - 1)).0
+    p.editor.apply_changes(changes)?
+    // At the very top, new lines should show rather than push the view down.
+    if p.top > 0 { p.top = p.editor.line_of(moved(top, changes)) }
+    if p.drag is .Text { unit, from, to } {
+        p.drag = .Text { unit, from: moved(from, changes), to: moved(to, changes) }
+    }
+    p.colour()
+}
+
+/// Where the text at `at` is after `changes`.
+fn moved(at: u64, changes: [Change]) -> u64 {
+    let added: u64 = 0
+    let removed: u64 = 0
+    for c in changes {
+        if c.at + c.delete <= at {
+            added += c.insert.len()
+            removed += c.delete
+        } else if c.at < at {
+            return c.at + added - removed
+        }
+    }
+    at + added - removed
+}
+
+priv fn Pane.colour(mut p: Pane) {
+    let rows = if p.view is .Some(view) { Layout.of(view, p.editor.line_count()).rows } else { FIRST_LINES }
+    p.editor.prepare(p.top + rows + 2)
+}
+
+/// Handles a message from `Pane.draw`. `wrap` is the same as there, and `cmds` are the app's.
+pub fn Pane.update<M>(
+    mut p: Pane, move msg: Msg, mut clip: Clipboard, mut cmds: ui.Cmds<M>, wrap: |move Msg| -> M,
+) -> Reply needs { ui.WindowHost } {
+    let reply = match move msg {
+        .Autoscroll => {
+            p.ticking = false
+            if p.autoscroll() { p.tick(mut cmds, wrap) }
+            Reply.Quiet
+        },
+        .Input { kind, x, y, mods, view } => {
+            p.view = .Some(view)
+            let reply = p.input(kind, x, y, mods, view, mut clip)
+            if kind is .Move && !p.ticking && p.held_outside(view) { p.tick(mut cmds, wrap) }
+            reply
+        },
+    }
+    p.colour()
+    reply
+}
+
+priv fn Pane.input(
+    mut p: Pane, kind: ui.InputKind, x: f32, y: f32, mods: ui.Mods, view: Viewport, mut clip: Clipboard,
+) -> Reply needs { ui.WindowHost } {
+    match kind {
+        .Down { button, clicks } if button is .Left => p.press(x, y, clicks, mods.shift, view),
+        .Move => p.move_to(x, y, view),
+        .Up { .. } | .Cancel => p.drag = .None,
+        .Wheel { dx, dy, precise } => p.scroll_wheel(dx, dy, precise, mods.shift, view),
+        .Focus => p.focused = true,
+        .Blur => {
+            p.focused = false
+            p.leaving = false
+            p.drag = .None
+        },
+        .Text { text } => {
+            p.leaving = false
+            return p.command(.Insert { text: text.clone() })
+        },
+        .Key { key, .. } => {
+            p.leaving = false
+            if key_action(key, mods) is .Some(action) { return p.act(action, view, mut clip) }
+        },
+        _ => {},
+    }
+    .Quiet
+}
+
+/// What a key asks for. `.None` leaves it to the app.
+@derive(Eq, Show)
+enum Action {
+    Do { command: Command }
+    Copy, Cut, Paste, Undo, Redo
+    Scroll { down: bool }
+    Page { down: bool, select: bool }
+    Escape
+}
+
+priv fn move_or_select(to: Motion, select: bool) -> Option<Action> { .Some(.Do { command: .Move { to, select } }) }
+
+fn key_action(key: ui.KeyIn, mods: ui.Mods) -> Option<Action> {
+    // Alt and Super combinations belong to the app and the desktop.
+    if mods.opt || mods.ctrl { return .None }
+    let word = mods.cmd
+    let select = mods.shift
+    match key {
+        .Left => move_or_select(if word { .WordLeft } else { .Left }, select),
+        .Right => move_or_select(if word { .WordRight } else { .Right }, select),
+        .Up if word && !select => .Some(.Scroll { down: false }),
+        .Down if word && !select => .Some(.Scroll { down: true }),
+        .Up => move_or_select(.Up, select),
+        .Down => move_or_select(.Down, select),
+        .Home => move_or_select(if word { .TextStart } else { .LineStart }, select),
+        .End => move_or_select(if word { .TextEnd } else { .LineEnd }, select),
+        .PageUp if !word => .Some(.Page { down: false, select }),
+        .PageDown if !word => .Some(.Page { down: true, select }),
+        .Backspace => .Some(.Do { command: .Delete { to: if word { .WordLeft } else { .Left } } }),
+        .Delete => .Some(.Do { command: .Delete { to: if word { .WordRight } else { .Right } } }),
+        .Enter if !word => .Some(.Do { command: .Newline }),
+        .Tab if !word => .Some(.Do { command: if select { .Outdent } else { .Indent } }),
+        .Space if !word => .Some(.Do { command: .Insert { text: " " } }),
+        .Escape if !word && !select => .Some(.Escape),
+        .Char { ch } if word => {
+            // Shift may or may not have made the letter a capital.
+            let first: u32 = 'A'
+            let last: u32 = 'Z'
+            let letter: u32 = if ch >= first && ch <= last { ch + 32 } else { ch }
+            match letter {
+                'z' => .Some(if select { .Redo } else { .Undo }),
+                _ if select => .None,
+                'a' => .Some(.Do { command: .SelectAll }),
+                'c' => .Some(.Copy),
+                'x' => .Some(.Cut),
+                'v' => .Some(.Paste),
+                'y' => .Some(.Redo),
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// The state that decides which events the editor takes.
+@derive(Copy)
+struct Held {
+    dragging: bool = false
+    leaving: bool = false
+}
+
+/// Whether the editor takes an event, or leaves it to the app.
+fn wants(held: Held, kind: ui.InputKind, mods: ui.Mods, resized: bool) -> bool {
+    match kind {
+        .Down { button, .. } => button is .Left,
+        .Move => held.dragging || resized,
+        .Up { .. } | .Cancel => held.dragging,
+        .Wheel { .. } | .Focus | .Blur => true,
+        .Text { .. } => !mods.cmd,
+        .Key { key, .. } => !(held.leaving && key == .Tab) && key_action(key, mods) is .Some(_),
+        _ => false,
+    }
+}
+
+priv fn Pane.command(mut p: Pane, move command: Command) -> Reply {
+    let change = p.editor.perform(command)
+    p.reveal()
+    match move change {
+        .Some(change) => .Changed { change: move change },
+        .None => .Quiet,
+    }
+}
+
+priv fn Pane.act(mut p: Pane, move action: Action, view: Viewport, mut clip: Clipboard) -> Reply needs { ui.WindowHost } {
+    match move action {
+        .Do { command } => return p.command(move command),
+        .Copy => {
+            let _ = clip.write(p.copied())
+        },
+        .Cut => {
+            // Only delete what is safely on the clipboard.
+            if clip.write(p.copied()) {
+                let (from, to) = p.editor.selection()
+                if from == to {
+                    let _ = p.editor.perform(.SelectLine { at: from })
+                }
+                let (from, to) = p.editor.selection()
+                if from != to { return p.command(.Delete { to: .Right }) }
+            }
+        },
+        .Paste => {
+            if clip.read() is .Some(text) { return p.command(.Insert { text: text.clone() }) }
+        },
+        .Undo => return .Undo,
+        .Redo => return .Redo,
+        .Scroll { down } => p.scroll_lines(down, 1, view),
+        .Page { down, select } => {
+            let count = std.num.max(Layout.of(view, p.editor.line_count()).rows, 2) - 1
+            p.scroll_lines(down, count, view)
+            return p.command(.Move { to: if down { .LinesDown { count } } else { .LinesUp { count } }, select })
+        },
+        .Escape => p.leaving = true,
+    }
+    .Quiet
+}
+
+/// The selection, or the whole current line when there is none.
+priv fn Pane.copied(p: Pane) -> str {
+    let (from, to) = p.editor.selection()
+    if from != to { return p.editor.selected_text() }
+    let (start, end) = p.editor.line_range(p.editor.line_of(from))
+    let line = p.editor.text()[start..end].clone()
+    line.push("\n")
+    line
+}
+
+priv fn Pane.scroll_lines(mut p: Pane, down: bool, count: u64, view: Viewport) {
+    let layout = Layout.of(view, p.editor.line_count())
+    p.top = if down {
+        std.num.max(p.top, std.num.min(p.top + count, layout.max_top))
+    } else {
+        p.top - std.num.min(p.top, count)
+    }
+}
+
+/// The widest of the lines on screen, in columns. Very long lines count their bytes.
+priv fn Pane.widest(p: Pane, rows: u64) -> u64 {
+    let widest: u64 = 0
+    for line in p.top..std.num.min(p.top + rows + 1, p.editor.line_count()) {
+        let (from, to) = p.editor.line_range(line)
+        let width = if to - from > LONG_LINE { to - from } else { p.editor.column_of(to) }
+        widest = std.num.max(widest, width)
+    }
+    widest
+}
+
+priv fn Pane.scroll_columns(mut p: Pane, right: bool, count: u64, layout: Layout) {
+    if right {
+        let widest = p.widest(layout.rows)
+        let most = if widest + 1 > layout.cols { widest + 1 - layout.cols } else { 0 }
+        p.left = std.num.max(p.left, std.num.min(p.left + count, most))
+    } else {
+        p.left -= std.num.min(p.left, count)
+    }
+}
+
+/// Whole steps of `unit` points in `moved`, keeping the rest in `part`.
+priv fn steps(mut part: f32, moved: f32, unit: f32) -> (bool, u64) {
+    part += moved / unit
+    let forward = part >= 0.0
+    let whole: u64 = (if forward { part } else { -part }).floor().to_u64()
+    part -= if forward { whole.to_f32() } else { -whole.to_f32() }
+    (forward, whole)
+}
+
+priv fn Pane.scroll_wheel(mut p: Pane, dx: f32, dy: f32, precise: bool, sideways: bool, view: Viewport) {
+    let across = if sideways { dx + dy } else { dx }
+    let down = if sideways { 0.0 } else { dy }
+    // A notch of a mouse wheel is 120 points and moves three lines.
+    let x = p.wheel_x
+    let y = p.wheel_y
+    let (lines_down, lines) = steps(mut y, down, if precise { view.line_h } else { 40.0 })
+    let (columns_right, columns) = steps(mut x, across, if precise { view.cell_w } else { 20.0 })
+    p.wheel_x = x
+    p.wheel_y = y
+    p.scroll_lines(lines_down, lines, view)
+    p.scroll_columns(columns_right, columns, Layout.of(view, p.editor.line_count()))
+}
+
+priv fn Pane.press(mut p: Pane, x: f32, y: f32, clicks: u32, shift: bool, view: Viewport) {
+    let layout = Layout.of(view, p.editor.line_count())
+    p.leaving = false
+    p.x = x
+    p.y = y
+    if x >= view.w - BAR_W {
+        let (at, len) = layout.thumb(p.top)
+        let grab = if y >= at && y < at + len { y - at } else { len / 2.0 }
+        p.drag = .Bar { grab }
+        p.top = layout.top_for(y - grab)
+        return
+    }
+    let at = p.position(x, y, layout)
+    let unit: Unit = if shift { .Char } else if clicks == 2 { .Word } else if clicks >= 3 { .Line } else { .Char }
+    match unit {
+        .Char => {
+            let _ = p.editor.perform(.PlaceCaret { at, select: shift })
+        },
+        .Word => {
+            let _ = p.editor.perform(.SelectWord { at })
+        },
+        .Line => {
+            let _ = p.editor.perform(.SelectLine { at })
+        },
+    }
+    let (from, to) = p.editor.selection()
+    p.drag = .Text { unit, from, to }
+}
+
+/// The text position under a point, held to what is on screen.
+priv fn Pane.position(p: Pane, x: f32, y: f32, layout: Layout) -> u64 {
+    let (row, column) = layout.cell(x, y)
+    let line = std.num.min(p.top + row, p.editor.line_count() - 1)
+    p.editor.at_column(line, p.left + column)
+}
+
+priv fn Pane.extend(mut p: Pane, view: Viewport) {
+    let .Text { unit, from, to } = p.drag else { return }
+    let at = p.position(p.x, p.y, Layout.of(view, p.editor.line_count()))
+    if unit is .Char {
+        let _ = p.editor.perform(.PlaceCaret { at, select: true })
+        return
+    }
+    let _ = p.editor.perform(if unit is .Word { .SelectWord { at } } else { .SelectLine { at } })
+    let (start, end) = p.editor.selection()
+    let (anchor, head) = if start < from { (to, start) } else { (from, std.num.max(end, to)) }
+    let _ = p.editor.perform(.PlaceCaret { at: anchor, select: false })
+    let _ = p.editor.perform(.PlaceCaret { at: head, select: true })
+}
+
+priv fn outside(x: f32, y: f32, view: Viewport, layout: Layout) -> bool {
+    y < 0.0 || y >= view.h || x < layout.text_x || x >= view.w - BAR_W
+}
+
+priv fn Pane.move_to(mut p: Pane, x: f32, y: f32, view: Viewport) {
+    p.x = x
+    p.y = y
+    match p.drag {
+        .None => {},
+        .Bar { grab } => p.top = Layout.of(view, p.editor.line_count()).top_for(y - grab),
+        .Text { .. } => p.extend(view),
+    }
+}
+
+/// Whether a text drag is being held past an edge, where nothing moves to scroll it further.
+priv fn Pane.held_outside(p: Pane, view: Viewport) -> bool {
+    p.drag is .Text && outside(p.x, p.y, view, Layout.of(view, p.editor.line_count()))
+}
+
+priv const TICK_MS: i64 = 40
+
+priv fn Pane.tick<M>(mut p: Pane, mut cmds: ui.Cmds<M>, wrap: |move Msg| -> M) {
+    p.ticking = true
+    cmds.after(std.time.millis(TICK_MS), wrap(.Autoscroll))
+}
+
+/// Lines to move in one tick for a pointer `past` points beyond an edge.
+priv fn speed(past: f32, line_h: f32) -> u64 { std.num.min(1 + (past / line_h / 2.0).floor().to_u64(), 10) }
+
+/// Scrolls towards a held pointer and extends the selection. True while it should go on.
+priv fn Pane.autoscroll(mut p: Pane) -> bool {
+    let .Some(view) = p.view else { return false }
+    if !p.held_outside(view) { return false }
+    let layout = Layout.of(view, p.editor.line_count())
+    if p.y < 0.0 { p.scroll_lines(false, speed(-p.y, view.line_h), view) }
+    if p.y >= view.h { p.scroll_lines(true, speed(p.y - view.h, view.line_h), view) }
+    if p.x < layout.text_x { p.scroll_columns(false, 2, layout) }
+    if p.x >= view.w - BAR_W { p.scroll_columns(true, 2, layout) }
+    p.extend(view)
+    true
+}

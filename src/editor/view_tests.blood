@@ -1,0 +1,558 @@
+namespace editor
+
+/// Ten lines of ten points, cells eight wide: with three-digit line numbers the text starts at 40,
+/// and 50 columns fit.
+const VIEW: Viewport = Viewport { w: 452.0, h: 100.0, cell_w: 8.0, line_h: 10.0 }
+
+const NONE: ui.Mods = ui.Mods {}
+const CTRL: ui.Mods = ui.Mods { cmd: true }
+const SHIFT: ui.Mods = ui.Mods { shift: true }
+const CTRL_SHIFT: ui.Mods = ui.Mods { cmd: true, shift: true }
+
+struct Bench {
+    p: Pane
+    clip: Clipboard
+    /// Timers asked for and not yet fired.
+    ticks: u64 = 0
+}
+
+fn open(text: str) -> Bench { Bench { p: Pane.new(Editor.new(text, Options {})), clip: Clipboard.new(0) } }
+
+/// `n` lines, each "line NNNNNN".
+fn numbered(n: u64) -> str {
+    let s = ""
+    for i in 0..n {
+        if i > 0 { s.push("\n") }
+        s.push("line ${100000 + i}")
+    }
+    s
+}
+
+fn Bench.send(mut b: Bench, move msg: Msg) -> Reply needs { ui.WindowHost } {
+    let cmds = ui.Cmds.new<Msg>()
+    let reply = b.p.update(move msg, mut b.clip, mut cmds) { move m => m }
+    b.ticks += cmds.len()
+    reply
+}
+
+fn Bench.event(mut b: Bench, move kind: ui.InputKind, x: f32, y: f32, mods: ui.Mods) -> Reply needs { ui.WindowHost } {
+    b.send(.Input { kind: move kind, x, y, mods, view: VIEW })
+}
+
+fn Bench.key(mut b: Bench, key: ui.KeyIn, mods: ui.Mods) -> Reply needs { ui.WindowHost } { b.event(.Key { key, repeat: false }, 0.0, 0.0, mods) }
+
+fn Bench.ctrl(mut b: Bench, letter: u32) -> Reply needs { ui.WindowHost } { b.key(.Char { ch: letter }, CTRL) }
+
+fn Bench.typed(mut b: Bench, text: str) -> Reply needs { ui.WindowHost } { b.event(.Text { text: text.clone() }, 0.0, 0.0, NONE) }
+
+/// The point in the middle of the left half of a cell on screen.
+fn Bench.press(mut b: Bench, row: u64, column: u64, clicks: u32, mods: ui.Mods) needs { ui.WindowHost } {
+    let _ = b.event(.Down { button: .Left, clicks }, 40.0 + column.to_f32() * 8.0 + 1.0, row.to_f32() * 10.0 + 5.0, mods)
+}
+
+fn Bench.move_to(mut b: Bench, x: f32, y: f32) needs { ui.WindowHost } { let _ = b.event(.Move, x, y, NONE) }
+
+fn Bench.release(mut b: Bench) needs { ui.WindowHost } { let _ = b.event(.Up { button: .Left }, 0.0, 0.0, NONE) }
+
+fn Bench.wheel(mut b: Bench, dy: f32, mods: ui.Mods) needs { ui.WindowHost } { let _ = b.event(.Wheel { dx: 0.0, dy, precise: false }, 100.0, 50.0, mods) }
+
+fn Bench.selected(b: Bench) -> str { b.p.editor.selected_text() }
+
+fn Bench.text(b: Bench) -> view str from { b } { b.p.editor.text() }
+
+fn Bench.caret(b: Bench) -> u64 { b.p.editor.caret() }
+
+/// The run texts painted on a row, joined by '|', without the line number.
+fn Bench.row(b: Bench, row: u64) -> str {
+    let frame = b.p.frame(VIEW)
+    let s = ""
+    for r in frame.runs {
+        if r.y != row.to_f32() * 10.0 || !(r.ink is .Code { .. }) { continue }
+        if !s.is_empty() { s.push("|") }
+        s.push("${((r.x - 40.0) / 8.0).floor().to_u64()}:")
+        s.push(r.text)
+    }
+    s
+}
+
+/// The blocks of one kind as "x,y,w".
+fn Bench.blocks(b: Bench, fill: Fill) -> str {
+    let frame = b.p.frame(VIEW)
+    let s = ""
+    for k in frame.blocks {
+        if k.fill != fill { continue }
+        if !s.is_empty() { s.push(" ") }
+        s.push("${k.x.floor().to_u64()},${k.y.floor().to_u64()},${k.w.floor().to_u64()}")
+    }
+    s
+}
+
+test "keys become commands" {
+    assert key_action(.Left, CTRL) == .Some(.Do { command: .Move { to: .WordLeft, select: false } })
+    assert key_action(.Right, CTRL_SHIFT) == .Some(.Do { command: .Move { to: .WordRight, select: true } })
+    assert key_action(.Up, SHIFT) == .Some(.Do { command: .Move { to: .Up, select: true } })
+    assert key_action(.Down, CTRL) == .Some(.Scroll { down: true })
+    assert key_action(.Home, NONE) == .Some(.Do { command: .Move { to: .LineStart, select: false } })
+    assert key_action(.End, CTRL_SHIFT) == .Some(.Do { command: .Move { to: .TextEnd, select: true } })
+    assert key_action(.PageDown, SHIFT) == .Some(.Page { down: true, select: true })
+    assert key_action(.Backspace, CTRL) == .Some(.Do { command: .Delete { to: .WordLeft } })
+    assert key_action(.Delete, NONE) == .Some(.Do { command: .Delete { to: .Right } })
+    assert key_action(.Enter, NONE) == .Some(.Do { command: .Newline })
+    assert key_action(.Tab, NONE) == .Some(.Do { command: .Indent })
+    assert key_action(.Tab, SHIFT) == .Some(.Do { command: .Outdent })
+    assert key_action(.Space, SHIFT) == .Some(.Do { command: .Insert { text: " " } })
+    assert key_action(.Char { ch: 'a' }, CTRL) == .Some(.Do { command: .SelectAll })
+    assert key_action(.Char { ch: 'c' }, CTRL) == .Some(.Copy)
+    assert key_action(.Char { ch: 'x' }, CTRL) == .Some(.Cut)
+    assert key_action(.Char { ch: 'v' }, CTRL) == .Some(.Paste)
+    assert key_action(.Char { ch: 'z' }, CTRL) == .Some(.Undo)
+    assert key_action(.Char { ch: 'z' }, CTRL_SHIFT) == .Some(.Redo)
+    assert key_action(.Char { ch: 'Z' }, CTRL_SHIFT) == .Some(.Redo)
+    assert key_action(.Char { ch: 'y' }, CTRL) == .Some(.Redo)
+}
+
+test "shortcuts the editor does not use are left to the app" {
+    assert key_action(.Char { ch: 's' }, CTRL) == .None
+    assert key_action(.Char { ch: 'c' }, CTRL_SHIFT) == .None
+    assert key_action(.Char { ch: 'a' }, NONE) == .None
+    assert key_action(.F { n: 2 }, NONE) == .None
+    assert key_action(.Left, ui.Mods { opt: true }) == .None
+    assert key_action(.Left, ui.Mods { ctrl: true }) == .None
+    assert key_action(.PageDown, CTRL) == .None
+    assert key_action(.Tab, CTRL) == .None
+    let idle: Held = Held {}
+    assert !wants(idle, .Key { key: .Char { ch: 's' }, repeat: false }, CTRL, false)
+    assert !wants(idle, .Text { text: "s" }, CTRL, false)
+    assert wants(idle, .Text { text: "s" }, NONE, false)
+    assert !wants(idle, .Down { button: .Right, clicks: 1 }, NONE, false)
+    assert !wants(idle, .Move, NONE, false)
+    assert wants(Held { dragging: true }, .Move, NONE, false)
+    assert wants(idle, .Move, NONE, true)
+}
+
+test "Escape lets the next Tab move focus" {
+    provide { ui.WindowHost } {
+        let b = open("a")
+        let tab: ui.InputKind = .Key { key: .Tab, repeat: false }
+        assert wants(Held { leaving: b.p.leaving }, tab, NONE, false)
+        let _ = b.key(.Escape, NONE)
+        assert !wants(Held { leaving: b.p.leaving }, tab, NONE, false)
+        assert !wants(Held { leaving: b.p.leaving }, tab, SHIFT, false)
+        let _ = b.key(.Right, NONE)
+        assert wants(Held { leaving: b.p.leaving }, tab, NONE, false)
+        assert b.text() == "a"
+    }
+}
+
+test "typing, Enter, Tab and deleting report the change" {
+    provide { ui.WindowHost } {
+        let b = open("one two")
+        assert b.typed("é") == .Changed { change: Change { at: 0, delete: 0, insert: "é" } }
+        assert b.key(.End, NONE) == .Quiet
+        assert b.key(.Enter, NONE) == .Changed { change: Change { at: 9, delete: 0, insert: "\n" } }
+        let _ = b.key(.Tab, NONE)
+        let _ = b.typed("日本")
+        assert b.text() == "éone two\n    日本"
+        let _ = b.key(.Backspace, NONE)
+        assert b.text() == "éone two\n    日"
+        let _ = b.key(.Tab, SHIFT)
+        assert b.text() == "éone two\n日"
+        let _ = b.key(.Backspace, CTRL)
+        let _ = b.key(.Backspace, NONE)
+        assert b.text() == "éone two"
+        let _ = b.key(.Home, NONE)
+        assert b.key(.Delete, CTRL) == .Changed { change: Change { at: 0, delete: 5, insert: "" } }
+        assert b.key(.Left, CTRL) == .Quiet
+        assert b.text() == " two"
+    }
+}
+
+test "undo and redo are only reported" {
+    provide { ui.WindowHost } {
+        let b = open("abc")
+        assert b.ctrl('z') == .Undo
+        assert b.key(.Char { ch: 'z' }, CTRL_SHIFT) == .Redo
+        assert b.ctrl('y') == .Redo
+        assert b.text() == "abc"
+    }
+}
+
+test "copy, cut and paste" {
+    provide { ui.WindowHost } {
+        let b = open("one\ntwo\nthree")
+        let _ = b.key(.Down, NONE)
+        let _ = b.ctrl('c')
+        assert b.clip.held == "two\n"
+        assert b.ctrl('x') == .Changed { change: Change { at: 4, delete: 4, insert: "" } }
+        assert b.text() == "one\nthree"
+        let _ = b.ctrl('v')
+        assert b.text() == "one\ntwo\nthree"
+        let _ = b.key(.Home, SHIFT)
+        let _ = b.key(.Up, SHIFT)
+        let _ = b.ctrl('c')
+        assert b.clip.held == "two\n"
+        let _ = b.ctrl('a')
+        let _ = b.ctrl('x')
+        assert b.text() == ""
+        assert b.clip.held == "one\ntwo\nthree"
+    }
+}
+
+test "clicks place the caret and select words and lines" {
+    provide { ui.WindowHost } {
+        let b = open("alpha beta\ngamma delta\nend")
+        b.press(1, 8, 1, NONE)
+        assert b.caret() == 19
+        b.release()
+        b.press(0, 2, 1, SHIFT)
+        assert b.selected() == "pha beta\ngamma de"
+        b.release()
+        b.press(1, 7, 2, NONE)
+        assert b.selected() == "delta"
+        b.release()
+        b.press(0, 7, 3, NONE)
+        assert b.selected() == "alpha beta\n"
+        b.release()
+        // The caret goes to the nearer side of the cell.
+        let _ = b.event(.Down { button: .Left, clicks: 1 }, 40.0 + 2.0 * 8.0 + 3.0, 5.0, NONE)
+        assert b.caret() == 2
+        let _ = b.event(.Down { button: .Left, clicks: 1 }, 40.0 + 2.0 * 8.0 + 5.0, 5.0, NONE)
+        assert b.caret() == 3
+        b.release()
+        // Past the end of a line and of the text.
+        b.press(0, 40, 1, NONE)
+        assert b.caret() == 10
+        b.press(9, 40, 1, NONE)
+        assert b.caret() == 26
+    }
+}
+
+test "dragging selects, by word or line after a double or triple click" {
+    provide { ui.WindowHost } {
+        let b = open("alpha beta\ngamma delta\nend")
+        b.press(0, 2, 1, NONE)
+        b.move_to(40.0 + 3.0 * 8.0, 15.0)
+        assert b.selected() == "pha beta\ngam"
+        b.release()
+        b.move_to(100.0, 5.0)
+        assert b.selected() == "pha beta\ngam"
+        b.press(0, 7, 2, NONE)
+        b.move_to(40.0 + 8.0 * 8.0, 15.0)
+        assert b.selected() == "beta\ngamma delta"
+        b.move_to(40.0 + 1.0 * 8.0, 5.0)
+        assert b.selected() == "alpha beta"
+        b.release()
+        b.press(1, 2, 3, NONE)
+        b.move_to(50.0, 25.0)
+        assert b.selected() == "gamma delta\nend"
+        b.move_to(50.0, 5.0)
+        assert b.selected() == "alpha beta\ngamma delta\n"
+    }
+}
+
+test "dragging past an edge scrolls on each tick until the button is let go" {
+    provide { ui.WindowHost } {
+        let b = open(numbered(100))
+        b.press(2, 0, 1, NONE)
+        b.move_to(60.0, 130.0)
+        assert b.ticks == 1
+        assert b.p.top_line() == 0
+        // Moving again does not start a second timer.
+        b.move_to(61.0, 130.0)
+        assert b.ticks == 1
+        let _ = b.send(.Autoscroll)
+        let first = b.p.top_line()
+        assert first > 0
+        assert b.ticks == 2
+        let _ = b.send(.Autoscroll)
+        assert b.p.top_line() == 2 * first
+        assert b.p.editor.line_of(b.caret()) == b.p.top_line() + 9
+        b.move_to(60.0, -30.0)
+        let _ = b.send(.Autoscroll)
+        assert b.p.top_line() < 2 * first
+        b.release()
+        let ticks = b.ticks
+        let _ = b.send(.Autoscroll)
+        assert b.ticks == ticks
+    }
+}
+
+test "dragging past the right edge scrolls sideways" {
+    provide { ui.WindowHost } {
+        let long = "0123456789"
+        for _ in 0..4 { long.push(long.clone()) }
+        let b = open(long)
+        b.press(0, 0, 1, NONE)
+        b.move_to(500.0, 5.0)
+        let _ = b.send(.Autoscroll)
+        let _ = b.send(.Autoscroll)
+        assert b.p.left_column() == 4
+        assert b.selected().len() == 54
+    }
+}
+
+test "a read-only editor can be read, copied and changed from elsewhere, but not typed in" {
+    provide { ui.WindowHost } {
+        let b = Bench { p: Pane.new(Editor.new("abc", Options { read_only: true })), clip: Clipboard.new(0) }
+        assert b.typed("x") == .Quiet
+        let _ = b.ctrl('a')
+        let _ = b.ctrl('x')
+        assert b.text() == "abc"
+        assert b.clip.held == "abc"
+        assert try { b.p.apply([Change { at: 0, delete: 1, insert: "z" }])? } is .Ok(_)
+        assert b.text() == "zbc"
+    }
+}
+
+test "the wheel scrolls both ways within limits and does not move the caret" {
+    provide { ui.WindowHost } {
+        let long = "x"
+        for _ in 0..8 { long.push(long.clone()) }
+        let text = numbered(30)
+        text.push("\n")
+        text.push(long)
+        let b = open(text)
+        b.wheel(120.0, NONE)
+        assert b.p.top_line() == 3
+        assert b.caret() == 0
+        b.wheel(-240.0, NONE)
+        assert b.p.top_line() == 0
+        for _ in 0..20 { b.wheel(120.0, NONE) }
+        assert b.p.top_line() == 21
+        // Sideways, as far as the longest line on screen: 256 characters in 50 columns.
+        b.wheel(120.0, SHIFT)
+        assert b.p.left_column() == 6
+        for _ in 0..60 { b.wheel(120.0, SHIFT) }
+        assert b.p.left_column() == 207
+        assert b.p.top_line() == 21
+        for _ in 0..60 { b.wheel(-120.0, SHIFT) }
+        assert b.p.left_column() == 0
+    }
+}
+
+test "the scrollbar can be clicked and dragged" {
+    provide { ui.WindowHost } {
+        let b = open(numbered(110))
+        let _ = b.event(.Down { button: .Left, clicks: 1 }, 445.0, 5.0, NONE)
+        assert b.p.top_line() == 0
+        b.move_to(445.0, 43.0)
+        assert b.p.top_line() == 50
+        b.move_to(300.0, 500.0)
+        assert b.p.top_line() == 100
+        b.release()
+        let _ = b.event(.Down { button: .Left, clicks: 1 }, 445.0, 2.0, NONE)
+        assert b.p.top_line() == 0
+        assert b.caret() == 0
+    }
+}
+
+test "the caret is followed after moving and typing, but not after scrolling" {
+    provide { ui.WindowHost } {
+        let b = open(numbered(100))
+        let _ = b.key(.End, CTRL)
+        assert b.p.top_line() == 90
+        b.wheel(-1200.0, NONE)
+        assert b.p.top_line() == 60
+        let _ = b.typed("!")
+        assert b.p.top_line() == 90
+        let _ = b.key(.Home, CTRL)
+        assert b.p.top_line() == 0
+        for _ in 0..10 { let _ = b.key(.Down, NONE) }
+        assert b.p.top_line() == 1
+        for _ in 0..8 { let _ = b.typed("abcdefgh") }
+        assert b.p.left_column() > 0
+        assert b.p.editor.column_of(b.caret()) < b.p.left_column() + 50
+        let _ = b.key(.Home, NONE)
+        assert b.p.left_column() == 0
+    }
+}
+
+test "Page Down and Page Up move a screen" {
+    provide { ui.WindowHost } {
+        let b = open(numbered(100))
+        let _ = b.key(.PageDown, NONE)
+        assert b.p.top_line() == 9
+        assert b.p.editor.line_of(b.caret()) == 9
+        let _ = b.key(.PageDown, SHIFT)
+        assert b.p.editor.line_of(b.caret()) == 18
+        assert !b.selected().is_empty()
+        let _ = b.key(.PageUp, NONE)
+        let _ = b.key(.PageUp, NONE)
+        assert b.p.top_line() == 0
+        let _ = b.key(.Down, CTRL)
+        assert b.p.top_line() == 1
+    }
+}
+
+test "changes from elsewhere leave the visible lines and the caret where they are" {
+    provide { ui.WindowHost } {
+        let b = open(numbered(100))
+        b.wheel(1200.0, NONE)
+        b.press(2, 5, 1, NONE)
+        b.release()
+        let before = b.row(0)
+        assert b.p.editor.line_of(b.caret()) == 32
+        assert try { b.p.apply([Change { at: 0, delete: 0, insert: "new\nnew\n" }])? } is .Ok(_)
+        assert b.p.top_line() == 32
+        assert b.row(0) == before
+        assert b.p.editor.line_of(b.caret()) == 34
+        // Removing three whole lines above.
+        assert try { b.p.apply([Change { at: 0, delete: 20, insert: "" }])? } is .Ok(_)
+        assert b.p.top_line() == 29
+        assert b.row(0) == before
+        // A change below moves nothing.
+        assert try { b.p.apply([Change { at: b.text().len(), delete: 0, insert: "\nx" }])? } is .Ok(_)
+        assert b.p.top_line() == 29
+        assert try { b.p.apply([Change { at: 100000, delete: 0, insert: "x" }])? } is .Err(_)
+    }
+}
+
+test "at the very top, lines added above show" {
+    let b = open("a\nb")
+    assert try { b.p.apply([Change { at: 0, delete: 0, insert: "new\n" }])? } is .Ok(_)
+    assert b.p.top_line() == 0
+    assert b.row(0) == "0:new"
+}
+
+test "moved follows text through several changes" {
+    let changes = [Change { at: 0, delete: 0, insert: "ab" }, Change { at: 4, delete: 3, insert: "" }, Change { at: 20, delete: 1, insert: "zz" }]
+    assert moved(0, changes) == 2
+    assert moved(4, changes) == 6
+    assert moved(5, changes) == 6
+    assert moved(10, changes) == 9
+    assert moved(30, changes) == 30
+}
+
+test "tabs, wide and combining characters stay on their columns" {
+    provide { ui.WindowHost } {
+        let b = open("a\tb 日本x\ne\u{301}f 👍!")
+        assert b.row(0) == "0:a|4:b |6:日|8:本|10:x"
+        assert b.row(1) == "0:e\u{301}|1:f |3:👍|5:!"
+        b.press(0, 10, 1, NONE)
+        assert b.caret() == 10
+        let _ = b.event(.Focus, 0.0, 0.0, NONE)
+        assert b.blocks(.Caret) == "120,0,2"
+        b.press(0, 6, 1, NONE)
+        b.move_to(40.0 + 10.0 * 8.0, 5.0)
+        assert b.selected() == "日本"
+        assert b.blocks(.Selection) == "88,0,32"
+    }
+}
+
+test "a selected line break shows as one more cell, also on empty lines" {
+    provide { ui.WindowHost } {
+        let b = open("ab\n\ncd")
+        let _ = b.ctrl('a')
+        assert b.blocks(.Selection) == "40,0,24 40,10,8 40,20,16"
+    }
+}
+
+test "the current line and line numbers stay put when scrolled sideways" {
+    provide { ui.WindowHost } {
+        let b = open("abcdefghij\nsecond")
+        b.p.left = 3
+        assert b.row(0) == "0:defghij"
+        assert b.row(1) == "0:ond"
+        let frame = b.p.frame(VIEW)
+        assert frame.runs[0].text == "1"
+        assert frame.runs[0].x == 24.0
+        assert frame.runs[0].ink == .CurrentNumber
+        assert b.blocks(.CurrentLine) == "0,0,452"
+        // The caret is off screen to the left, and there is none without focus.
+        assert b.blocks(.Caret) == ""
+        let _ = b.event(.Focus, 0.0, 0.0, NONE)
+        assert b.blocks(.Caret) == ""
+        b.p.left = 0
+        assert b.blocks(.Caret) == "40,0,2"
+        let _ = b.event(.Blur, 0.0, 0.0, NONE)
+        assert b.blocks(.Caret) == ""
+    }
+}
+
+test "only the lines and columns on screen are painted, however large the file" {
+    provide { ui.WindowHost } {
+        let b = open(numbered(150000))
+        // At the start, where every line is still below.
+        assert b.p.frame(VIEW).runs.len() <= 33
+        let _ = b.key(.End, CTRL)
+        let frame = b.p.frame(VIEW)
+        assert b.p.top_line() == 149990
+        assert frame.runs.len() <= 33
+        assert frame.blocks.len() <= 6
+    }
+}
+
+test "trailing spaces are not carried past the right edge" {
+    let spaces = " "
+    for _ in 0..10 { spaces.push(spaces.clone()) }
+    assert painted(open("a$spaces")) <= 52
+}
+
+/// Bytes of text in a frame, line numbers included.
+priv fn painted(b: Bench) -> u64 {
+    let total: u64 = 0
+    for r in b.p.frame(VIEW).runs { total += r.text.len() }
+    total
+}
+
+test "a very long line paints only its visible columns" {
+    provide { ui.WindowHost } {
+        let long = "ab "
+        for _ in 0..20 { long.push(long.clone()) }
+        let b = open(long)
+        assert painted(b) <= 52
+        let _ = b.key(.End, NONE)
+        assert b.p.left_column() > 3000000
+        assert painted(b) <= 52
+    }
+}
+
+/// The same pane inside a real `ui` scene, driven by window input.
+struct App { p: Pane, text_changes: u64 = 0 }
+
+fn app_draw(a: App, mut v: ui.View<Msg>) { a.p.draw(mut v, "code", "Code", Theme.dark()) { move m => m } }
+
+fn app_send(mut a: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, move input: ui.Input) needs { ui.WindowHost } {
+    w.input_with(mut a, input, app_draw) { mut a, move msg, move cmds =>
+        let clip = Clipboard.new(0)
+        let reply = a.p.update(move msg, mut clip, mut cmds) { move m => m }
+        if reply is .Changed { .. } { a.text_changes += 1 }
+        cmds
+    }
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, app_draw)
+}
+
+test "in a ui scene, clicks, text, keys and the wheel reach the pane" {
+    provide { ui.WindowHost } {
+        let a = App { p: Pane.new(Editor.new(numbered(150000), Options {})) }
+        let w = ui.Scene.open_in<Msg>(1, 64, 600.0, 400.0)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(a, mut sh, ui.OutlineText {}, app_draw)
+        app_send(mut a, mut w, mut sh, .Down { x: 300.0, y: 5.0 })
+        app_send(mut a, mut w, mut sh, .Up { x: 300.0, y: 5.0 })
+        assert a.p.focused()
+        assert a.p.editor.caret() == 11
+        app_send(mut a, mut w, mut sh, .Commit { text: "é" })
+        app_send(mut a, mut w, mut sh, .Key { key: .Enter })
+        app_send(mut a, mut w, mut sh, .Key { key: .Tab })
+        assert a.text_changes == 3
+        assert a.p.editor.text()[0..21] == "line 100000é\n    \nli"
+        app_send(mut a, mut w, mut sh, .Wheel { x: 100.0, y: 100.0, dy: 120.0 })
+        assert a.p.top_line() == 3
+        // Escape, then Tab, leaves the text alone.
+        app_send(mut a, mut w, mut sh, .Key { key: .Escape })
+        app_send(mut a, mut w, mut sh, .Key { key: .Tab })
+        assert a.text_changes == 3
+    }
+}
+
+test "Shift+Tab outdents with the cursor inside the line" {
+    provide { ui.WindowHost } {
+        let b = open("fn a() {\n    let x = 1")
+        b.press(1, 8, 1, NONE)
+        assert b.caret() == 17
+        let _ = b.key(.Tab, SHIFT)
+        assert b.text() == "fn a() {\nlet x = 1"
+        assert b.caret() == 13
+    }
+}

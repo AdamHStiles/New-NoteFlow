@@ -1,3 +1,145 @@
+/// A small text editor built on the `editor` package: `editor_example [FILE]`. Nothing is saved.
+///
+/// F2 switches between the dark and light theme. F3 inserts a line at the top and F4 removes the
+/// first line, as if someone else had.
 namespace editor_example
 
-pub fn main() {}
+enum Msg {
+    Editor(editor.Msg)
+    ToggleTheme
+    AddAbove
+    RemoveAbove
+}
+
+struct State {
+    pane: editor.Pane
+    /// The text as of the last change, to know what each change removed.
+    text: str
+    undo: Vec<editor.Change> = []
+    redo: Vec<editor.Change> = []
+    light: bool = false
+}
+
+fn new_state(move text: str, move file_name: str) -> State {
+    State { pane: editor.Pane.new(editor.Editor.new(text, editor.Options { file_name: move file_name })), text: move text }
+}
+
+/// Applies `c` to our copy of the text and returns the change that would take it back.
+fn record(mut s: State, c: editor.Change) -> editor.Change {
+    let removed = s.text[c.at..c.at + c.delete].clone()
+    let text = s.text[0..c.at].clone()
+    text.push(c.insert)
+    text.push(s.text[c.at + c.delete..s.text.len()])
+    s.text = move text
+    editor.Change { at: c.at, delete: c.insert.len(), insert: move removed }
+}
+
+/// Makes a change that did not come from typing, and returns its inverse.
+fn change(mut s: State, move c: editor.Change) -> Option<editor.Change> {
+    try { s.pane.apply([c.clone()])? } catch { editor.BadChange {} => return .None }
+    .Some(record(mut s, c))
+}
+
+fn step(mut s: State, forward: bool) {
+    let from: Option<editor.Change> = try {
+        .Some(if forward { s.redo.pop()? } else { s.undo.pop()? })
+    } catch { NotFound {} => .None }
+    let .Some(c) = from else { return }
+    let end = c.at + c.insert.len()
+    if change(mut s, c.clone()) is .Some(inverse) {
+        if forward { s.undo.push(inverse.clone()) } else { s.redo.push(inverse.clone()) }
+        let _ = s.pane.editor.run(.PlaceCaret { at: end, select: false })
+        s.pane.reveal()
+    }
+}
+
+/// Keeps the undo positions right after text was added or removed at the very top.
+fn shift(mut list: Vec<editor.Change>, added: u64, removed: u64) {
+    for i in 0..list.len() {
+        let at = list[i].at
+        list[i].at = if at >= removed { at - removed + added } else { added }
+    }
+}
+
+fn elsewhere(mut s: State, move c: editor.Change) {
+    let added = c.insert.len()
+    let removed = c.delete
+    if change(mut s, move c) is .Some(_) {
+        shift(mut s.undo, added, removed)
+        shift(mut s.redo, added, removed)
+    }
+}
+
+fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut clip: editor.Clipboard) needs { ui.WindowHost } {
+    match move msg {
+        .Editor(m) => {
+            let reply = s.pane.update(move m, mut clip, mut cmds) { move inner => Msg.Editor(inner) }
+            match reply {
+                .Changed { change } => {
+                    s.undo.push(record(mut s, change))
+                    s.redo.clear()
+                },
+                .Undo => step(mut s, false),
+                .Redo => step(mut s, true),
+                .Quiet => {},
+            }
+        },
+        .ToggleTheme => s.light = !s.light,
+        .AddAbove => elsewhere(mut s, editor.Change { at: 0, delete: 0, insert: "// A line added by someone else\n" }),
+        .RemoveAbove => {
+            let (_, end) = s.pane.editor.line_range(0)
+            let delete = std.num.min(end + 1, s.text.len())
+            elsewhere(mut s, editor.Change { at: 0, delete, insert: "" })
+        },
+    }
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let theme = if s.light { editor.Theme.light() } else { editor.Theme.dark() }
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+        v.key(.F { n: 2 }, ui.Mods {}, .ToggleTheme)
+        v.key(.F { n: 3 }, ui.Mods {}, .AddAbove)
+        v.key(.F { n: 4 }, ui.Mods {}, .RemoveAbove)
+        v.row("bar", ui.Box { gap: 8.0 }) { mut v =>
+            v.button("theme", "Theme (F2)", .ToggleTheme)
+            v.button("add", "Add above (F3)", .AddAbove)
+            v.button("remove", "Remove above (F4)", .RemoveAbove)
+        }
+        s.pane.draw(mut v, "code", "Code editor", theme) { move m => Msg.Editor(m) }
+    }
+}
+
+const SAMPLE: str = """
+// Sample text: type, select, scroll and try the shortcuts in the README.
+fn main() {
+	let tabbed = "a tab indents this line"
+    let wide = "日本語 한글 ｆｕｌｌ width"
+    let emoji = "👍 🎉 ok"
+    let combined = "é ñ ô (a letter and a mark)"
+    let accented = "héllo wörld"
+    for i in 0..10 {
+        print(i * 2) // a number
+    }
+
+    let long = "This line is long enough to run past the right edge of the window, so that moving to its end with the End key has to scroll sideways."
+}
+"""
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let args = std.os.args()
+        let name = "sample.rs"
+        let text = SAMPLE.clone()
+        if args.len() > 0 {
+            name = args[0].clone()
+            let read = try { std.sys.Fs.read_text(args[0])? } catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("cannot read ${args[0]} as text")
+                    return 1
+                },
+            }
+            text = read.replace("\r\n", "\n")
+        }
+        editor.run("editor example: $name", 900.0, 600.0, new_state(move text, move name), draw, { mut s, move m, mut c, mut k => on(mut s, move m, mut c, mut k) }, { _, _ => {} })
+    }
+}
