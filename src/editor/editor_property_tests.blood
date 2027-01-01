@@ -1,0 +1,278 @@
+namespace editor
+
+// Random commands and outside changes on text that mixes every kind of character.
+
+priv fn piece(mut t: std.Tape) -> str {
+    ["a", "b", "_", " ", " ", "\t", "\n", "\n", ".", "=", "é", "\u{301}", "日", "👍", "\u{200d}", "👩", "🇬"][t.pick(17)].clone()
+}
+
+priv fn draw_text(mut t: std.Tape, max: u64) -> str {
+    let out = ""
+    for _ in 0..t.pick(max + 1) { out.push(piece(mut t)) }
+    out
+}
+
+priv fn draw_boundary(mut t: std.Tape, text: str, from: u64) -> u64 {
+    text.floor_char_boundary(t.uint_span(from, text.len()))
+}
+
+priv fn draw_motion(mut t: std.Tape) -> Motion {
+    match t.pick(12) {
+        0 => .Left, 1 => .Right, 2 => .WordLeft, 3 => .WordRight, 4 => .Up, 5 => .Down,
+        6 => .LinesUp { count: t.pick(4) }, 7 => .LinesDown { count: t.pick(4) },
+        8 => .LineStart, 9 => .LineEnd, 10 => .TextStart, _ => .TextEnd,
+    }
+}
+
+priv fn draw_command(mut t: std.Tape, len: u64) -> Command {
+    match t.pick(11) {
+        0 => {
+            let text = draw_text(mut t, 5)
+            if t.pick(4) == 0 { text.push(["\r\n", "\r", "\0"][t.pick(3)]) }
+            .Insert { text: move text }
+        },
+        1 => .Newline,
+        2 => .Indent,
+        3 => .Outdent,
+        4 => .Delete { to: draw_motion(mut t) },
+        5 => .Move { to: draw_motion(mut t), select: t.pick(2) == 0 },
+        6 => .PlaceCaret { at: t.pick(len + 2), select: t.pick(2) == 0 },
+        7 => .SelectWord { at: t.pick(len + 2) },
+        8 => .SelectLine { at: t.pick(len + 2) },
+        9 => .SelectAll,
+        _ => .Move { to: draw_motion(mut t), select: true },
+    }
+}
+
+/// Changes in order without overlapping, which may touch.
+priv fn draw_changes(mut t: std.Tape, text: str) -> Vec<Change> {
+    let changes: Vec<Change> = []
+    let at: u64 = 0
+    for _ in 0..t.pick(5) {
+        let start = draw_boundary(mut t, text, at)
+        let end = if t.pick(3) == 0 { start } else { draw_boundary(mut t, text, start) }
+        changes.push(Change { at: start, delete: end - start, insert: draw_text(mut t, 3) })
+        at = end
+    }
+    changes
+}
+
+priv fn draw_options(mut t: std.Tape) -> Options {
+    Options { tab_width: 1 + t.pick(4), tabs: t.pick(2) == 0 }
+}
+
+/// The text with the changes made, built the obvious way.
+priv fn reference(text: str, changes: Vec<Change>) -> str {
+    let out = ""
+    let done: u64 = 0
+    for c in changes {
+        out.push(text[done..c.at])
+        out.push(c.insert)
+        done = c.at + c.delete
+    }
+    out.push(text[done..text.len()])
+    out
+}
+
+/// The line starts are those of a fresh scan, and the cursor and selection are within the text.
+priv fn sound(e: Editor) -> bool {
+    let text = e.text()
+    let line: u64 = 0
+    let start: u64 = 0
+    for i in 0..=text.len() {
+        if i == text.len() || text.byte(i) == '\n' {
+            if line >= e.line_count() || e.line_range(line) != (start, i) || e.line_of(i) != line { return false }
+            line += 1
+            start = i + 1
+        }
+    }
+    let (from, to) = e.selection()
+    line == e.line_count() && to <= text.len() && text.is_char_boundary(from) && text.is_char_boundary(to) && (e.caret() == from || e.caret() == to)
+}
+
+/// Neither end of the change could be left out.
+priv fn minimal(old: str, c: Change) -> bool {
+    let removed = old[c.at..c.at + c.delete]
+    if removed.is_empty() || c.insert.is_empty() { return !removed.is_empty() || !c.insert.is_empty() }
+    let first = std.text.decode_char(removed, 0).c != std.text.decode_char(c.insert, 0).c
+    let a = removed.floor_char_boundary(removed.len() - 1)
+    let b = c.insert.floor_char_boundary(c.insert.len() - 1)
+    first && std.text.decode_char(removed, a).c != std.text.decode_char(c.insert, b).c
+}
+
+test "commands report exactly what they changed, among changes from elsewhere" {
+    verify.property(seed: 1, trials: 1500) { mut t =>
+        let options = draw_options(mut t)
+        let e = Editor.new(draw_text(mut t, 25), move options)
+        let ok = true
+        for _ in 0..12 {
+            let old = e.text().to_owned()
+            if t.pick(4) == 0 {
+                let changes = draw_changes(mut t, old)
+                ok = ok && (try e.apply(changes.view_of())).is_ok() && e.text() == reference(old, changes)
+            } else {
+                let command = draw_command(mut t, old.len())
+                let result = e.run(command)
+                if result is .Some(c) {
+                    // Applying it to the old text gives the new one, so nothing else was touched.
+                    ok = ok && minimal(old, c) && reference(old, [c.clone()]) == e.text()
+                } else {
+                    ok = ok && old == e.text()
+                }
+            }
+            ok = ok && sound(e) && !e.text().contains("\r") && !e.text().contains("\0")
+        }
+        ok
+    }
+}
+
+test "columns and positions round-trip" {
+    verify.property(seed: 2, trials: 600) { mut t =>
+        let options = draw_options(mut t)
+        let e = Editor.new(draw_text(mut t, 20), move options)
+        let text = e.text().to_owned()
+        let at = draw_boundary(mut t, text, 0)
+        let line = e.line_of(at)
+        let (from, to) = e.line_range(line)
+        let column = e.column_of(at)
+        let back = e.at_column(line, column)
+        let wanted = t.pick(30)
+        let near = e.at_column(line, wanted)
+        // No character edge on the line is closer to the column asked for.
+        let closest = true
+        let i = from
+        while i <= to {
+            closest = closest && distance(e.column_of(near), wanted) <= distance(e.column_of(i), wanted)
+            if i == to { break }
+            i = from + std.text.next_grapheme(text[from..to], i - from)
+        }
+        back >= from && back <= at && e.column_of(back) == column && near >= from && near <= to && closest
+    }
+}
+
+priv fn distance(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+priv fn state(e: Editor) -> (str, u64, u64) { (e.text().to_owned(), e.anchor, e.caret) }
+
+test "changes applied at once match applying them one at a time from last to first" {
+    verify.property(seed: 3, trials: 1500) { mut t =>
+        let text = draw_text(mut t, 20)
+        let anchor = draw_boundary(mut t, text, 0)
+        let caret = if t.pick(3) == 0 { anchor } else { draw_boundary(mut t, text, 0) }
+        let changes = draw_changes(mut t, text)
+        let together = Editor.new(text, Options {})
+        let apart = Editor.new(text, Options {})
+        for e in [anchor, caret] {
+            let _ = together.run(.PlaceCaret { at: e, select: e == caret })
+            let _ = apart.run(.PlaceCaret { at: e, select: e == caret })
+        }
+        let ok = (try together.apply(changes.view_of())).is_ok()
+        for i in 0..changes.len() {
+            let c = changes[changes.len() - 1 - i].clone()
+            ok = ok && (try apart.apply([move c])).is_ok()
+        }
+        ok && state(together) == state(apart) && together.text() == reference(text, changes) && sound(together)
+    }
+}
+
+test "a refused batch changes nothing" {
+    verify.property(seed: 4, trials: 500) { mut t =>
+        let text = draw_text(mut t, 12)
+        let changes = draw_changes(mut t, text)
+        // Starts and then ends inside a character, put after everything else.
+        text.push("日x")
+        let cut = text.len() - 4
+        let bad = match t.pick(7) {
+            0 => Change { at: text.len() + 1 + t.pick(3), delete: 0, insert: "x" },
+            1 => Change { at: text.len(), delete: 1 + t.pick(3), insert: "" },
+            2 => Change { at: t.pick(text.len() + 1), delete: std.u64.MAX - t.pick(3), insert: "" },
+            3 => Change { at: text.len(), delete: 0, insert: "a\r" },
+            4 => Change { at: cut + 1 + t.pick(2), delete: 0, insert: "x" },
+            5 => Change { at: cut, delete: 1 + t.pick(2), insert: "" },
+            _ => Change { at: std.u64.MAX, delete: std.u64.MAX, insert: "" },
+        }
+        changes.push(move bad)
+        let e = Editor.new(text, Options {})
+        let _ = e.run(.PlaceCaret { at: t.pick(text.len() + 1), select: false })
+        let before = state(e)
+        (try e.apply(changes.view_of())).is_err() && state(e) == before && sound(e)
+    }
+}
+
+// EDIT-7. Every character is different, so the ones around a position say where it is.
+
+priv fn distinct(mut t: std.Tape, count: u64, mut next: u32) -> str {
+    let out = ""
+    for _ in 0..count {
+        if t.pick(6) == 0 {
+            out.push("\n")
+        } else {
+            out.push(std.text.from_scalar(next))
+            next += 1
+        }
+    }
+    out
+}
+
+/// The characters on each side of `at`, empty at the ends of the text.
+priv fn around(text: str, at: u64) -> (str, str) {
+    let before = if at == 0 { "" } else { text[text.floor_char_boundary(at - 1)..at].clone() }
+    let after = if at == text.len() { "" } else { text[at..std.text.next_grapheme(text, at)].clone() }
+    (before, after)
+}
+
+test "EDIT-7 the characters around the cursor and selection stay around them when others edit elsewhere" {
+    verify.property(seed: 5, trials: 2000) { mut t =>
+        // Different newlines look alike, so positions are told apart by their neighbours.
+        let next: u32 = 0x4E00
+        let text = distinct(mut t, t.pick(20), mut next)
+        let anchor = draw_boundary(mut t, text, 0)
+        let caret = if t.pick(3) == 0 { anchor } else { draw_boundary(mut t, text, 0) }
+        let e = Editor.new(text, Options {})
+        let _ = e.run(.PlaceCaret { at: anchor, select: false })
+        let _ = e.run(.PlaceCaret { at: caret, select: true })
+
+        let changes: Vec<Change> = []
+        let at: u64 = 0
+        for _ in 0..1 + t.pick(4) {
+            let start = draw_boundary(mut t, text, at)
+            let end = draw_boundary(mut t, text, start)
+            let insert = distinct(mut t, t.pick(4), mut next)
+            // Elsewhere: nothing next to either position is removed, and nothing is put at one.
+            let near = touches(text, start, end, anchor) || touches(text, start, end, caret)
+            if !near { changes.push(Change { at: start, delete: end - start, insert: move insert }) }
+            at = end
+        }
+        let ok = (try e.apply(changes.view_of())).is_ok()
+        let new = e.text()
+        ok && around(new, e.anchor) == around(text, anchor) && around(new, e.caret()) == around(text, caret)
+    }
+}
+
+/// Whether replacing `start..end` touches the position `p` or a character beside it.
+priv fn touches(text: str, start: u64, end: u64, p: u64) -> bool {
+    let low = if p == 0 { 0 } else { text.floor_char_boundary(p - 1) }
+    let high = if p == text.len() { p } else { std.text.next_grapheme(text, p) }
+    // A deletion may stop just short of the neighbours, and an insertion just outside them.
+    !(end <= low || start >= high)  || start == p || end == p
+}
+
+test "the lines the highlighter is not told about are unchanged" {
+    verify.property(seed: 6, trials: 1000) { mut t =>
+        let text = draw_text(mut t, 20)
+        let changes = draw_changes(mut t, text)
+        let e = Editor.new(text, Options {})
+        // The lines as a highlighter would keep them, with those it must redo marked.
+        let kept = text.split("\n")
+        for (first, removed, added) in e.replace(changes.view_of()) {
+            let next = kept.slice(0, first)
+            for _ in 0..added + 1 { next.push("redo") }
+            for line in first + removed + 1..kept.len() { next.push(kept[line].clone()) }
+            kept = next
+        }
+        let new = e.text().to_owned().split("\n")
+        let ok = kept.len() == new.len()
+        for i in 0..std.num.min(kept.len(), new.len()) { ok = ok && (kept[i] == "redo" || kept[i] == new[i]) }
+        ok && sound(e)
+    }
+}

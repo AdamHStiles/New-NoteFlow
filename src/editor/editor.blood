@@ -62,6 +62,8 @@ pub struct Editor {
     /// The end of the selection that stays put. Equal to `caret` when nothing is selected.
     priv anchor: u64
     priv caret: u64
+    /// The column that up and down aim for, while they are being used.
+    priv goal: Option<u64> = .None
     priv highlighter: Highlighter
 }
 
@@ -97,32 +99,244 @@ pub fn Editor.line_of(e: Editor, at: u64) -> u64 {
     low
 }
 
+/// The selected text, for copying.
+pub fn Editor.selected_text(e: Editor) -> str {
+    let (from, to) = e.selection()
+    e.text[from..to].clone()
+}
+
 /// Runs what the user asked for. Returns the change to the text, if there was one.
 pub fn Editor.run(mut e: Editor, command: Command) -> Option<Change> {
+    let goal = e.goal
+    e.goal = .None
+    let (from, to) = e.selection()
     match command {
+        .Move { to: motion, select } => {
+            let vertical = match motion {
+                .Up | .Down | .LinesUp { .. } | .LinesDown { .. } => true,
+                _ => false,
+            }
+            // Without `select`, moving first drops the selection at the side it moves towards.
+            let collapse = !select && from != to
+            let at = match motion {
+                .Up | .LinesUp { .. } if collapse => from,
+                .Down | .LinesDown { .. } if collapse => to,
+                _ => e.caret,
+            }
+            let column = if vertical { goal ?? e.column_of(at) } else { 0 }
+            e.caret = match motion {
+                .Left if collapse => from,
+                .Right if collapse => to,
+                _ => e.motion_end(motion, at, column),
+            }
+            if !select { e.anchor = e.caret }
+            if vertical { e.goal = .Some(column) }
+            .None
+        },
         .PlaceCaret { at, select } => {
-            e.caret = e.text.floor_char_boundary(std.num.min(at, e.text.len()))
+            e.caret = e.boundary(at)
             if !select { e.anchor = e.caret }
             .None
         },
-        .Insert { text } if !e.options.read_only => {
-            let (from, to) = e.selection()
-            let change = Change { at: from, delete: to - from, insert: text.clone() }
-            e.replace(change)
-            e.caret = from + text.len()
-            e.anchor = e.caret
-            .Some(move change)
+        .SelectWord { at } => {
+            let (start, end) = e.word_at(e.boundary(at))
+            e.select(start, end)
         },
-        _ => .None,
+        .SelectLine { at } => {
+            let line = e.line_of(e.boundary(at))
+            let (start, end) = e.line_range(line)
+            e.select(start, std.num.min(end + 1, e.text.len()))
+        },
+        .SelectAll => e.select(0, e.text.len()),
+        _ if e.options.read_only => .None,
+        .Insert { text } => e.type_over(from, to, normalised(text)),
+        .Newline => {
+            let start = e.starts[e.line_of(from)]
+            let indented = std.text.skip_bytes(e.text, start) { b => b == ' ' || b == '\t' }
+            let text = "\n"
+            text.push(e.text[start..std.num.min(indented, from)])
+            e.type_over(from, to, move text)
+        },
+        .Indent => {
+            if e.line_of(from) != e.line_of(to) { return e.indent_lines(from, to) }
+            let width = e.tab_width()
+            let text = if e.options.tabs { "\t" } else { std.text.repeat(" ", width - e.column_of(from) % width) }
+            e.type_over(from, to, move text)
+        },
+        .Outdent => e.outdent_lines(from, to),
+        .Delete { to: motion } => {
+            if from != to { return e.type_over(from, to, "") }
+            let at = e.caret
+            let other = if motion == .Left { e.backspace(at) } else { e.motion_end(motion, at, e.column_of(at)) }
+            if other == at { return .None }
+            e.type_over(std.num.min(at, other), std.num.max(at, other), "")
+        },
     }
+}
+
+priv fn Editor.boundary(e: Editor, at: u64) -> u64 { e.text.floor_char_boundary(std.num.min(at, e.text.len())) }
+
+priv fn Editor.select(mut e: Editor, from: u64, to: u64) -> Option<Change> {
+    e.anchor = from
+    e.caret = to
+    .None
+}
+
+priv fn normalised(text: str) -> str { text.replace("\r\n", "\n").replace("\r", "\n").replace("\0", "") }
+
+/// Puts `text` in place of `from..to` and the cursor after it.
+priv fn Editor.type_over(mut e: Editor, from: u64, to: u64, move text: str) -> Option<Change> {
+    let change = narrowed(from, e.text[from..to], text)
+    if change is .Some(c) { let _ = e.replace([c.clone()]) }
+    e.caret = from + text.len()
+    e.anchor = e.caret
+    change
+}
+
+/// Where backspace deletes to. In leading spaces that is the previous indent stop.
+priv fn Editor.backspace(e: Editor, at: u64) -> u64 {
+    let start = e.starts[e.line_of(at)]
+    let indented = std.text.skip_bytes(e.text, start) { b => b == ' ' || b == '\t' }
+    if at == start || at > indented || e.text.byte(at - 1) != ' ' { return e.motion_end(.Left, at, 0) }
+    let width = e.tab_width()
+    // Counted byte by byte: a mark typed after the last space joins it into one character.
+    let column: u64 = 0
+    for i in start..at { column += e.cells(e.text[i..i + 1], column) }
+    let stop = (column - 1) / width * width
+    let to = at
+    while to > start && e.text.byte(to - 1) == ' ' && at - to < column - stop { to -= 1 }
+    to
+}
+
+/// The lines a selection touches, leaving out a last one of which nothing is selected.
+priv fn Editor.selected_lines(e: Editor, from: u64, to: u64) -> (u64, u64) {
+    let first = e.line_of(from)
+    let last = e.line_of(to)
+    if last > first && e.starts[last] == to { (first, last) } else { (first, last + 1) }
+}
+
+priv fn Editor.indent_lines(mut e: Editor, from: u64, to: u64) -> Option<Change> {
+    let unit = if e.options.tabs { "\t" } else { std.text.repeat(" ", e.tab_width()) }
+    let edits: Vec<Change> = []
+    let (first, end) = e.selected_lines(from, to)
+    for line in first..end {
+        let (start, stop) = e.line_range(line)
+        if !e.text[start..stop].trim().is_empty() { edits.push(Change { at: start, delete: 0, insert: unit.clone() }) }
+    }
+    e.edit_lines(edits)
+}
+
+priv fn Editor.outdent_lines(mut e: Editor, from: u64, to: u64) -> Option<Change> {
+    let width = e.tab_width()
+    let edits: Vec<Change> = []
+    let (first, end) = e.selected_lines(from, to)
+    for line in first..end {
+        let start = e.starts[line]
+        let spaces = std.text.skip_bytes(e.text, start) { b => b == ' ' } - start
+        // Back to the previous stop, or else one tab.
+        let delete = if spaces > 0 {
+            spaces - (spaces - 1) / width * width
+        } else if start < e.text.len() && e.text.byte(start) == '\t' {
+            1
+        } else {
+            0
+        }
+        if delete > 0 { edits.push(Change { at: start, delete, insert: "" }) }
+    }
+    e.edit_lines(edits)
+}
+
+/// Makes several changes as one: what is returned covers them all.
+priv fn Editor.edit_lines(mut e: Editor, edits: Vec<Change>) -> Option<Change> {
+    if edits.is_empty() { return .None }
+    let low = edits[0].at
+    let high = edits[edits.len() - 1].at + edits[edits.len() - 1].delete
+    let old = e.text[low..high].clone()
+    let before = e.text.len()
+    let _ = e.replace(edits)
+    for i in 0..edits.len() {
+        let c = edits[edits.len() - 1 - i].clone()
+        e.anchor = shift_caret(e.anchor, c)
+        e.caret = shift_caret(e.caret, c)
+    }
+    narrowed(low, old, e.text[low..high + e.text.len() - before])
+}
+
+/// The smallest change that turns `old`, found at `at`, into `new`.
+priv fn narrowed(at: u64, old: str, new: str) -> Option<Change> {
+    let shorter = std.num.min(old.len(), new.len())
+    let start: u64 = 0
+    while start < shorter && old.byte(start) == new.byte(start) { start += 1 }
+    while !old.is_char_boundary(start) { start -= 1 }
+    let end: u64 = 0
+    while end < shorter - start && old.byte(old.len() - 1 - end) == new.byte(new.len() - 1 - end) { end += 1 }
+    while !old.is_char_boundary(old.len() - end) { end -= 1 }
+    if start + end == old.len() && old.len() == new.len() { return .None }
+    .Some(Change { at: at + start, delete: old.len() - start - end, insert: new[start..new.len() - end].clone() })
 }
 
 /// Applies changes made elsewhere, all at once. Each `at` is a position in the text as it is
 /// now, and they are in order without overlapping. The cursor and selection keep their place in
 /// the surrounding text. A bad change leaves everything as it was.
 pub fn Editor.apply(mut e: Editor, changes: [Change]) fails { BadChange } {
-    for i in 0..changes.len { let _ = e.text.len() }
-    fail BadChange {}
+    let len = e.text.len()
+    let end: u64 = 0
+    for i in 0..changes.len {
+        let at = changes[i].at
+        let delete = changes[i].delete
+        // Subtract rather than add, so hostile offsets cannot overflow.
+        if at > len || delete > len - at || at < end { fail BadChange {} }
+        if !e.text.is_char_boundary(at) || !e.text.is_char_boundary(at + delete) { fail BadChange {} }
+        if changes[i].insert.contains("\r") || changes[i].insert.contains("\0") { fail BadChange {} }
+        end = at + delete
+    }
+    if changes.len == 0 { return }
+    let column: Option<u64> = if e.goal.is_some() { .Some(e.column_of(e.caret)) } else { .None }
+    let _ = e.replace(changes)
+    // As if made one at a time from last to first, which leaves earlier positions standing.
+    for i in 0..changes.len { e.follow(changes[changes.len - 1 - i]) }
+    if column is .Some(before) {
+        if e.column_of(e.caret) != before { e.goal = .None }
+    }
+}
+
+/// Moves the cursor and selection past one change made elsewhere.
+priv fn Editor.follow(mut e: Editor, c: Change) {
+    if e.anchor == e.caret {
+        e.caret = shift_caret(e.caret, c)
+        e.anchor = e.caret
+        return
+    }
+    let (from, to) = e.selection()
+    let start = shift_start(from, c)
+    let end = shift_end(to, c)
+    // Both ends were in replaced text.
+    if start >= end {
+        start = c.at
+        end = c.at
+    }
+    if e.anchor < e.caret {
+        e.anchor = start
+        e.caret = end
+    } else {
+        e.anchor = end
+        e.caret = start
+    }
+}
+
+/// A lone cursor: text inserted right at it goes after it.
+priv fn shift_caret(p: u64, c: Change) -> u64 {
+    if p <= c.at { p } else if p >= c.at + c.delete { p - c.delete + c.insert.len() } else { c.at }
+}
+
+/// The first byte of a selection: text inserted there stays outside it.
+priv fn shift_start(p: u64, c: Change) -> u64 {
+    if p < c.at { p } else if p >= c.at + c.delete { p - c.delete + c.insert.len() } else { c.at + c.insert.len() }
+}
+
+/// The end of a selection: text inserted there stays outside it.
+priv fn shift_end(p: u64, c: Change) -> u64 {
+    if p <= c.at { p } else if p > c.at + c.delete { p - c.delete + c.insert.len() } else { c.at }
 }
 
 /// What to draw on a line: coloured pieces in order, covering it, with offsets from its start.
@@ -135,17 +349,54 @@ pub fn Editor.spans(e: Editor, line: u64) -> Vec<Span> {
 /// Makes sure the lines before `end` can be drawn in colour. Call it before drawing them.
 pub fn Editor.prepare(mut e: Editor, end: u64) { e.highlighter.reach(e.text, e.starts, std.num.min(end, e.starts.len())) }
 
-/// The one place that changes the text.
-priv fn Editor.replace(mut e: Editor, c: Change) {
-    let first = e.line_of(c.at)
-    let removed = e.line_of(c.at + c.delete) - first
-    let text = e.text[0..c.at].clone()
-    text.push(c.insert)
-    text.push(e.text[c.at + c.delete..e.text.len()])
+/// The one place that changes the text. The changes are in order, do not overlap and fit it.
+/// Returns what the highlighter was told, in order.
+fn Editor.replace(mut e: Editor, changes: [Change]) -> Vec<(u64, u64, u64)> {
+    let len = e.text.len()
+    for i in 0..changes.len { len = len + changes[i].insert.len() - changes[i].delete }
+    let text = std.text.with_capacity(len)
+    let starts: Vec<u64> = Vec.with_capacity(e.starts.len() + 1)
+    starts.push(0)
+    // For the highlighter: the line, and the line breaks removed and added.
+    let lines: Vec<(u64, u64, u64)> = []
+    let done: u64 = 0
+    let line: u64 = 1
+    let inserted: u64 = 0
+    let deleted: u64 = 0
+    for i in 0..changes.len {
+        let at = changes[i].at
+        let end = at + changes[i].delete
+        let insert = changes[i].insert
+        text.push(e.text[done..at])
+        text.push(insert)
+        done = end
+        while line < e.starts.len() && e.starts[line] <= at {
+            starts.push(e.starts[line] + inserted - deleted)
+            line += 1
+        }
+        let first = e.line_of(at)
+        let removed = e.line_of(end) - first
+        line += removed
+        let added: u64 = 0
+        for j in 0..insert.len() {
+            if insert.byte(j) == '\n' {
+                starts.push(at + inserted - deleted + j + 1)
+                added += 1
+            }
+        }
+        lines.push((first, removed, added))
+        inserted += insert.len()
+        deleted += changes[i].delete
+    }
+    text.push(e.text[done..e.text.len()])
+    while line < e.starts.len() {
+        starts.push(e.starts[line] + inserted - deleted)
+        line += 1
+    }
     e.text = text
-    let lines: Vec<u64> = [0]
-    for i in 0..e.text.len() { if e.text.byte(i) == '\n' { lines.push(i + 1) } }
-    let added = lines.len() + removed - e.starts.len()
-    e.starts = lines
-    e.highlighter.changed(first, removed, added)
+    e.starts = starts
+    // Last first, so that each line number still holds when the highlighter hears of it.
+    lines.reverse()
+    for (first, removed, added) in lines { e.highlighter.changed(first, removed, added) }
+    lines
 }
