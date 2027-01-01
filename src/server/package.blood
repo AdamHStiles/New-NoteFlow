@@ -1,10 +1,14 @@
 Package {
     name: "server"
     version: "0.1.0"
-    caps: [.Clock, .Fs, .Random, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "core", caps: [] }
         Dep { name: "access", caps: [.Random], allow_ffi: true }
         Dep { name: "store", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "socket", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "crypto.awslc", source: .Blood, caps: [.Random], allow_ffi: true }
     ]
+    ffi: Ffi {}
 }

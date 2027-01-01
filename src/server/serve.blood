@@ -1,0 +1,85 @@
+/// Joins the sockets, the hub and the password workers in one loop.
+namespace server
+
+/// Each password check takes 19 MiB and about 25 ms of a processor.
+priv const WORKERS: u64 = 4
+priv const TURN_NS: u64 = 1_000_000_000
+
+priv struct Done { conn: u64, answer: Answer }
+
+/// Serves until `stop` is true, which is looked at after every turn. A server that is killed
+/// instead loses nothing anyone was told was saved.
+pub fn serve(mut sockets: socket.Server, max_message: u64, stop: std.sync.Atomic<bool>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, socket.PeerLookup, crypto.Crypto, store.Store }
+    fails { std.sys.IoError, std.os.Errno } {
+    let hub = Hub.new()?
+    let jobs = std.sync.Channel.unbounded<Job>()
+    defer std.sync.Channel.release(move jobs)
+    let done = std.sync.Channel.unbounded<Done>()
+    defer std.sync.Channel.release(move done)
+    let waker = sockets.waker()?
+    defer waker.release()
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        // Runs after the jobs are closed, which is what ends a worker.
+        defer workers.drain_with { move w => w.cancel() }
+        defer jobs.close()
+        for _ in 0..WORKERS { workers.push_linear(fork { work(jobs, done, waker) }) }
+        let events: Vec<socket.Event> = []
+        while !stop.load(.Acquire) {
+            events.clear()
+            sockets.turn(TURN_NS, mut events)?
+            let now = Now { mono_ns: std.sys.Clock.now(), wall_ms: std.time.wall_ns() / 1_000_000 }
+            for e in events {
+                match e {
+                    .Opened { conn, peer, .. } => hub.opened(conn, address_key(peer)),
+                    .Text { conn, text } => hub.heard(conn, text, now),
+                    .Closed { conn } => hub.closed(conn),
+                }
+            }
+            while done.try_recv() is .Ok(d) { hub.answer(d.conn, d.answer) }
+            for o in hub.flush() {
+                match o {
+                    .Send { conn, text } => sockets.send(conn, text),
+                    .Trust { conn } => sockets.set_max_message(conn, max_message),
+                    // 1011: the server hit a problem. The client should come back.
+                    .Disconnect { conn } => sockets.disconnect(conn, 1011, "could not save"),
+                    .Work { job } => { let _ = jobs.send(job.clone()) },
+                }
+            }
+        }
+    }
+}
+
+priv fn work(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, waker: std.sys.Waker)
+    needs { crypto.Crypto, std.sys.Random } {
+    loop {
+        let next: Option<Job> = try jobs.recv()
+        let .Some(job) = next else { return }
+        let _ = done.send(Done { conn: job.conn, answer: answer(job) })
+        waker.wake()
+    }
+}
+
+priv fn answer(job: Job) -> Answer needs { crypto.Crypto, std.sys.Random } {
+    match job.kind {
+        .Hash => {
+            let hash: Option<str> = try access.hash(job.password)
+            match hash { .Some(h) => .Hashed { hash: h.clone() }, .None => .Failed }
+        },
+        .Check { stored } => {
+            let right: Option<bool> = try access.check(job.password, stored)
+            match right { .Some(r) => .Checked { right: r }, .None => .Failed }
+        },
+    }
+}
+
+/// One person usually has a whole /64 of IPv6 addresses, so those count as one.
+priv fn address_key(ip: str) -> str {
+    let v6: Option<std.sys.Ipv6Addr> = try std.sys.Ipv6Addr.parse(ip)
+    match v6 {
+        // An IPv4 address written as IPv6 is one address.
+        .Some(a) if !(a.hi == 0 && (a.lo >> 32) == 0xFFFF) => std.sys.Ipv6Addr { hi: a.hi, lo: 0 }.text(),
+        _ => ip.clone(),
+    }
+}
