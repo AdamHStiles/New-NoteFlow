@@ -1,0 +1,88 @@
+namespace client
+
+/// Turns events into what the session says, as the window will.
+fn drive(mut s: Session, l: Line, url: core.RoomUrl, mut turn: u64) needs { std.sys.Net, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    for e in l.take(turn) {
+        match e {
+            .Open => s.connected(),
+            .Text { text } => s.heard(text, now),
+            .Lost => s.lost(now),
+        }
+    }
+    s.tick(now)
+    for d in s.take_work() {
+        match d {
+            .Connect => {
+                turn += 1
+                l.connect(turn, url)
+            },
+            .Send { text } => l.send(text),
+            .Disconnect => {
+                l.hang_up()
+                s.lost(now)
+            },
+        }
+    }
+}
+
+/// Waits for the bell as the window does, and drives the session, until `done`.
+fn until(mut s: Session, l: Line, url: core.RoomUrl, mut turn: u64, done: Session -> bool) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { let _ = (try std.sys.Poll.close(mut poll)).is_ok() }
+    std.sys.Poll.register(mut poll, l.bell(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let by = std.sys.Clock.now() + 20 * SECOND
+    let ready: Vec<std.sys.PollEvent> = []
+    while std.sys.Clock.now() < by {
+        drive(mut s, l, url, mut turn)
+        if done(s) { return true }
+        // Nothing but the bell ends this wait early, and it is not waited out.
+        let before = std.sys.Clock.now()
+        if s.status() is .Offline { .. } { std.time.sleep(std.time.millis(20)) } else {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(10 * SECOND))?
+            if std.sys.Clock.now() - before > 9 * SECOND { return false }
+        }
+    }
+    false
+}
+
+fn work_with_a_line(port: u16) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, tls.Tls } fails { std.sys.IoError } {
+    let line = Line.new()?
+    defer line.close()
+    let fine = false
+    scope {
+        let worker = fork { line.work() }
+        fine = use_a_line(line, port) ?? false
+        line.stop()
+        worker.join()
+    }
+    fine
+}
+
+fn use_a_line(line: Line, port: u16) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let turn: u64 = 0
+    let url = here(port, "")
+    let ann = Session.create("First", "password", "ann")
+    if !until(mut ann, line, url, mut turn, { s => s.status() == .Online })? { return false }
+    let _ = ann.add_file("a.txt", "x".repeat(3_000_000))
+    if !until(mut ann, line, url, mut turn, { s => s.files().len() == 1 })? { return false }
+    let file = ann.files()[0].id
+    ann.open(file)
+    // ROOM-4: on to another room at once. What the first one still sends is not for the second.
+    drive(mut ann, line, url, mut turn)
+    turn += 1
+    let second = Session.create("Second", "password", "ann")
+    if !until(mut second, line, url, mut turn, { s => s.status() == .Online })? { return false }
+    second.room_name() == "Second" && second.files().is_empty() && second.people() == 1
+}
+
+test "ROOM-4 the connection's thread wakes the window, and changing rooms leaves the old one behind" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, tls.Disabled, socket.PeerLookup, crypto.awslc.Sys, crypto.awslc.Live } {
+        let dir = std.r#test.TempDir.with_prefix("noteflow-worker")?
+        defer dir.close_quiet()
+        let port: u16 = 0
+        assert while_serving(std.path.join(dir.path(), "nf.db"), mut port) { p => work_with_a_line(p) ?? false }
+    }
+}

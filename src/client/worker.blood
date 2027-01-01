@@ -1,0 +1,122 @@
+/// Runs the connection on a thread of its own, so that nothing on the network can hold up the
+/// window.
+namespace client
+
+/// What the connection is asked to do. `turn` numbers each connection, so that what an earlier
+/// one still had to say can be told apart.
+priv enum Order {
+    Connect { turn: u64, url: core.RoomUrl }
+    Send { text: str }
+    HangUp
+}
+
+priv struct Report { turn: u64, event: Event }
+
+/// Between the window's thread and the connection's.
+pub struct Line {
+    priv orders: std.sync.Channel<Order>
+    priv reports: std.sync.Channel<Report>
+    /// Holds the link until `work` takes it: a thread cannot be given one outright.
+    priv links: std.sync.Channel<Link>
+    priv waker: std.sys.Waker
+    /// Something to read here means there are events to take.
+    priv bell: std.os.Fd
+    priv ringer: std.os.Fd
+}
+
+pub fn Line.new() -> Line needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let bell = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    errdefer std.sys.Net.close_quiet(move bell)
+    let ringer = std.sys.Net.accept(listener)?
+    errdefer std.sys.Net.close_quiet(move ringer)
+    std.sys.Net.set_nonblocking(bell, true)?
+    std.sys.Net.set_nonblocking(ringer, true)?
+    let link = Link.new()?
+    errdefer link.close()
+    let waker = link.waker()?
+    let links = std.sync.Channel.new<Link>(1)
+    give(links, move link)
+    Line { orders: std.sync.Channel.unbounded<Order>(), reports: std.sync.Channel.unbounded<Report>(), links, waker, bell, ringer }
+}
+
+/// After `work` has returned, if it ever ran.
+pub fn Line.close(move l: Line) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let Line { orders, reports, links, waker, bell, ringer } = move l
+    std.sync.Channel.release(move orders)
+    std.sync.Channel.release(move reports)
+    links.close_drain { move link => link.close() }
+    waker.release()
+    std.sys.Net.close_quiet(move bell)
+    std.sys.Net.close_quiet(move ringer)
+}
+
+/// Makes `work` return.
+pub fn Line.stop(l: Line) {
+    l.orders.close()
+    l.waker.wake()
+}
+
+/// Becomes readable when there is something for `take`.
+pub fn Line.bell(l: Line) -> i32 { l.bell.borrow().raw_fd() }
+
+pub fn Line.connect(l: Line, turn: u64, url: core.RoomUrl) { l.order(.Connect { turn, url: url.clone() }) }
+pub fn Line.send(l: Line, text: str) { l.order(.Send { text: text.clone() }) }
+pub fn Line.hang_up(l: Line) { l.order(.HangUp) }
+
+priv fn Line.order(l: Line, move o: Order) {
+    let _ = l.orders.send(move o)
+    l.waker.wake()
+}
+
+/// What has happened on connection number `turn` since the last call.
+pub fn Line.take(l: Line, turn: u64) -> Vec<Event> needs { std.sys.Net } {
+    // Silence the bell first: whatever comes after this rings it again.
+    let rung = std.bytes.Bytes.new()
+    let _ = (try std.sys.Net.recv_upto(l.bell, mut rung, 65536)).is_ok()
+    let events: Vec<Event> = []
+    while l.reports.try_recv() is .Ok(r) { if r.turn == turn { events.push(r.event.clone()) } }
+    events
+}
+
+/// Runs the connection until `stop`. Call it once.
+pub fn Line.work(l: Line)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let got: Option<Link> = try l.links.recv()
+    let .Some(link) = move got else { return }
+    defer link.close()
+    let turn: u64 = 0
+    let events: Vec<Event> = []
+    while !l.orders.is_closed() {
+        while l.orders.try_recv() is .Ok(o) {
+            match o {
+                .Connect { turn: t, url } => {
+                    turn = t
+                    link.connect(url)
+                },
+                .Send { text } => link.send(text),
+                .HangUp => link.hang_up(),
+            }
+        }
+        events.clear()
+        let ok = (try link.turn(60 * SECOND_NS, mut events)).is_ok()
+        if events.is_empty() {
+            // Only running out of memory or the like makes waiting itself fail.
+            if !ok { std.time.sleep(std.time.millis(100)) }
+            continue
+        }
+        for e in events { let _ = l.reports.send(Report { turn, event: e.clone() }) }
+        let _ = (try std.sys.Net.send(l.ringer, std.bytes.of_str("!"))).is_ok()
+    }
+}
+
+priv const SECOND_NS: u64 = 1_000_000_000
+
+priv fn give(links: std.sync.Channel<Link>, move link: Link) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    match move links.try_send(move link) {
+        .Ok(_) => {},
+        .Err(.Full { item }) => item.close(),
+        .Err(.Closed { item }) => item.close(),
+    }
+}
