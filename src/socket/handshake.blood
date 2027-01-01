@@ -1,0 +1,68 @@
+/// Reading the HTTP request that asks for a WebSocket.
+namespace socket
+
+priv enum Request {
+    Upgrade { path: str, accept: str },
+    Refused { status: str },
+}
+
+/// `head` is a whole request head, blank line included.
+priv fn read_request(head: str, allowed_origins: Vec<str>) -> Request {
+    let bad: Request = .Refused { status: "400 Bad Request" }
+    let lines: Vec<str> = head.split("\r\n")
+    let parts: Vec<str> = lines[0].split(" ")
+    if parts.len() != 3 || parts[0] != "GET" || parts[2] != "HTTP/1.1" || !visible_path(parts[1]) { return bad }
+    let host: bool = false
+    let upgrade: bool = false
+    let connection: bool = false
+    let version: str = ""
+    let keys: u64 = 0
+    let accept: str = ""
+    let forbidden: bool = false
+    for i in 1..lines.len() {
+        let line: str = lines[i].clone()
+        if line == "" { continue }
+        let colon: u64 = line.find(":") ?? return bad
+        let field: str = line[0..colon].clone()
+        // A space here means a folded or malformed header.
+        if field == "" || field.contains(" ") || field.contains("\t") { return bad }
+        let name: str = std.text.ascii_lower_str(field)
+        let value: str = line[colon + 1..line.len()].trim().clone()
+        if name == "host" {
+            host = true
+        } else if name == "upgrade" {
+            upgrade = has_token(value, "websocket")
+        } else if name == "connection" {
+            connection = connection || has_token(value, "upgrade")
+        } else if name == "sec-websocket-version" {
+            version = value.clone()
+        } else if name == "sec-websocket-key" {
+            keys += 1
+            accept = http.websocket_accept_key(value)
+        } else if name == "origin" {
+            forbidden = forbidden || !allowed_origins.contains(value)
+        }
+    }
+    if !(upgrade && connection) { return bad }
+    if version != "13" { return .Refused { status: "426 Upgrade Required" } }
+    if !host || keys != 1 || accept == "" { return bad }
+    if forbidden { return .Refused { status: "403 Forbidden" } }
+    .Upgrade { path: parts[1].clone(), accept }
+}
+
+priv fn visible_path(path: str) -> bool {
+    if !path.starts_with("/") { return false }
+    for i in 0..path.len() {
+        let b: u8 = path.byte(i)
+        if b <= ' ' || b >= 127 { return false }
+    }
+    true
+}
+
+/// Whether a comma-separated header value names `token`, in any case.
+priv fn has_token(value: str, token: str) -> bool {
+    for part in value.split(",") {
+        if std.text.eq_ignore_ascii_case(part.trim(), token) { return true }
+    }
+    false
+}

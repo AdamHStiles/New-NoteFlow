@@ -1,0 +1,328 @@
+/// The server side of one connection. No I/O and no clock: bytes and the time go in, events
+/// and bytes to write come out.
+namespace socket
+
+/// Buffers that have grown past this are freed once empty, so an idle connection stays small.
+priv const KEEP_BYTES: u64 = 4096
+
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    Handshake,
+    Open,
+    /// Only what is queued still matters. Anything more from the client is thrown away.
+    Closing,
+    /// Close the socket now.
+    Dead,
+}
+
+pub struct Conn {
+    priv id: u64,
+    priv peer: str,
+    priv phase: Phase,
+    priv rx: std.bytes.Bytes,
+    /// How much of `rx` has been decoded.
+    priv rx_at: u64,
+    priv head_scanned: u64,
+    /// The fragments of an unfinished message.
+    priv parts: std.bytes.Bytes,
+    priv in_message: bool,
+    priv max_message: u64,
+    priv tx: std.bytes.Bytes,
+    priv tx_at: u64,
+    /// Bytes still to be written before the last pong is out.
+    priv pong_left: u64,
+    priv born_ns: u64,
+    priv alive_ns: u64,
+    priv pinged: bool,
+    /// Set while the socket is not taking everything, since it last took something.
+    priv blocked_since: Option<u64>,
+    priv close_by: Option<u64>,
+    priv opened: bool,
+    priv reported: bool,
+}
+
+pub fn Conn.new(id: u64, move peer: str, now_ns: u64, cfg: Config) -> Conn {
+    Conn {
+        id,
+        peer: move peer,
+        phase: .Handshake,
+        rx: std.bytes.Bytes.new(),
+        rx_at: 0,
+        head_scanned: 0,
+        parts: std.bytes.Bytes.new(),
+        in_message: false,
+        max_message: cfg.max_message_bytes,
+        tx: std.bytes.Bytes.new(),
+        tx_at: 0,
+        pong_left: 0,
+        born_ns: now_ns,
+        alive_ns: now_ns,
+        pinged: false,
+        blocked_since: .None,
+        close_by: .None,
+        opened: false,
+        reported: false,
+    }
+}
+
+pub fn Conn.phase(c: Conn) -> Phase { c.phase }
+
+/// Bytes queued and not yet written.
+pub fn Conn.unsent(c: Conn) -> u64 { c.tx.len() - c.tx_at }
+
+/// The bytes to write are `tx()` from `tx_at()` on. Report what went out with `wrote`.
+pub fn Conn.tx(c: Conn) -> view std.bytes.Bytes from { c } { c.tx }
+
+pub fn Conn.tx_at(c: Conn) -> u64 { c.tx_at }
+
+/// Memory held for data in either direction.
+pub fn Conn.buffered(c: Conn) -> u64 { c.rx.cap() + c.parts.cap() + c.tx.cap() }
+
+/// Records that the socket took `n` bytes, possibly none.
+pub fn Conn.wrote(mut c: Conn, n: u64, now_ns: u64) {
+    c.tx_at += n
+    c.pong_left = if c.pong_left > n { c.pong_left - n } else { 0 }
+    if c.unsent() == 0 {
+        // Draining a backlog shows the client is there, though it has had no chance to say so.
+        if c.blocked_since is .Some(_) { c.alive_ns = now_ns }
+        c.blocked_since = .None
+        c.tx_at = 0
+        if c.tx.cap() > KEEP_BYTES { c.tx = std.bytes.Bytes.new() } else { c.tx.clear() }
+        return
+    }
+    if c.blocked_since is .None {
+        c.blocked_since = .Some(now_ns)
+    } else if n > 0 {
+        c.blocked_since = .Some(now_ns)
+        c.alive_ns = now_ns
+    }
+    // Moving the rest down only once half has gone keeps the total copying linear.
+    if c.tx_at >= c.unsent() {
+        c.tx.consume(c.tx_at)
+        c.tx_at = 0
+    }
+}
+
+priv fn Conn.frame(mut c: Conn, opcode: u8, payload: [u8]) {
+    http.ws_encode_frame_into(mut c.tx, true, opcode, payload, .None)
+}
+
+priv fn Conn.drop_input(mut c: Conn) {
+    c.rx = std.bytes.Bytes.new()
+    c.rx_at = 0
+    c.parts = std.bytes.Bytes.new()
+}
+
+/// The connection is lost or given up on: nothing more is read or written.
+pub fn Conn.die(mut c: Conn) {
+    c.phase = .Dead
+    c.drop_input()
+    c.tx = std.bytes.Bytes.new()
+    c.tx_at = 0
+    c.blocked_since = .None
+}
+
+priv fn Conn.close_with(mut c: Conn, body: [u8]) {
+    c.frame(http.WS_OPCODE_CLOSE, body)
+    c.phase = .Closing
+    c.drop_input()
+}
+
+priv fn Conn.fail_with(mut c: Conn, code: u16) {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.push_u16_be(code)
+    c.close_with(body.view_of())
+}
+
+/// Queues a text message. A client that would be owed more than the limit is given up on.
+pub fn Conn.send(mut c: Conn, text: str, cfg: Config) {
+    if c.phase != .Open { return }
+    if c.unsent() + text.len() > cfg.max_queued_bytes {
+        c.die()
+        return
+    }
+    let body: Vec<u8> = std.bytes.of_str(text)
+    c.frame(http.WS_OPCODE_TEXT, body.view_of())
+}
+
+/// Queues a close frame behind what is already queued. A long `reason` is cut short.
+pub fn Conn.disconnect(mut c: Conn, code: u16, reason: str) {
+    if c.phase != .Open { return }
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.push_u16_be(code)
+    // A control frame holds 125 bytes, two of them the code.
+    body.push_str(if reason.len() <= 123 { reason } else { reason[0..reason.floor_char_boundary(123)] })
+    c.close_with(body.view_of())
+}
+
+pub fn Conn.set_max_message(mut c: Conn, bytes: u64, cfg: Config) {
+    c.max_message = std.num.min(bytes, cfg.max_trusted_message_bytes)
+}
+
+/// Answers with a plain HTTP response instead of an upgrade.
+pub fn Conn.refuse(mut c: Conn, status: str) {
+    c.tx.push_str("HTTP/1.1 $status\r\nContent-Type: text/plain\r\nContent-Length: ${status.len() + 1}\r\nConnection: close\r\n")
+    if status.starts_with("426") { c.tx.push_str("Sec-WebSocket-Version: 13\r\n") }
+    c.tx.push_str("\r\n$status\n")
+    c.phase = .Closing
+    c.drop_input()
+}
+
+/// Whether everything owed has been written and the write side should now be shut down.
+pub fn Conn.wants_shutdown(c: Conn) -> bool { c.phase == .Closing && c.unsent() == 0 && c.close_by is .None }
+
+/// Records that the write side was shut down: the client now has a limited time to hang up.
+pub fn Conn.shut(mut c: Conn, now_ns: u64, cfg: Config) { c.close_by = .Some(now_ns.saturating_add(cfg.close_timeout_ns)) }
+
+/// Appends `Closed`, once, when an opened connection is no longer open. `feed` does this
+/// itself; call it after anything else that can end a connection.
+pub fn Conn.report(mut c: Conn, mut events: Vec<Event>) {
+    if c.opened && !c.reported && c.phase != .Open {
+        c.reported = true
+        events.push(.Closed { conn: c.id })
+    }
+}
+
+/// Runs the timers. `true` if that queued bytes or ended the connection.
+pub fn Conn.tick(mut c: Conn, now_ns: u64, cfg: Config) -> bool {
+    if c.phase == .Dead { return false }
+    let late: bool = c.phase == .Handshake && now_ns - c.born_ns >= cfg.handshake_timeout_ns
+    let stalled: bool = c.blocked_since is .Some(since) && now_ns - since >= cfg.stall_timeout_ns
+    let lingered: bool = c.close_by is .Some(by) && now_ns >= by
+    let silent: u64 = if c.phase == .Open { now_ns - c.alive_ns } else { 0 }
+    if late || stalled || lingered || silent >= cfg.silence_timeout_ns {
+        c.die()
+        return true
+    }
+    if silent >= cfg.ping_interval_ns && !c.pinged {
+        c.frame(http.WS_OPCODE_PING, [])
+        c.pinged = true
+        return true
+    }
+    false
+}
+
+/// Takes received bytes and appends whatever they complete to `events`.
+pub fn Conn.feed(mut c: Conn, data: [u8], now_ns: u64, cfg: Config, mut events: Vec<Event>) {
+    if c.phase != .Handshake && c.phase != .Open { return }
+    c.alive_ns = now_ns
+    c.pinged = false
+    c.rx.push_bytes(data)
+    if c.phase == .Handshake { c.handshake(cfg, mut events) }
+    while c.phase == .Open && c.step(mut events) {}
+    if c.rx_at > 0 {
+        c.rx.consume(c.rx_at)
+        c.rx_at = 0
+    }
+    if c.rx.is_empty() && c.rx.cap() > KEEP_BYTES { c.rx = std.bytes.Bytes.new() }
+    c.report(mut events)
+}
+
+priv fn Conn.handshake(mut c: Conn, cfg: Config, mut events: Vec<Event>) {
+    let rx: [u8] = c.rx.view_of()
+    let end: u64 = 0
+    // Only bytes not yet searched, or a trickled request would be rescanned each time.
+    for i in c.head_scanned..rx.len {
+        if i >= 3 && rx[i] == '\n' && rx[i - 1] == '\r' && rx[i - 2] == '\n' && rx[i - 3] == '\r' {
+            end = i + 1
+            break
+        }
+    }
+    c.head_scanned = rx.len
+    let length: u64 = if end == 0 { rx.len } else { end }
+    if length > cfg.max_head_bytes {
+        c.refuse("431 Request Header Fields Too Large")
+        return
+    }
+    if end == 0 { return }
+    let head: str = std.text.from_utf8_slice(c.rx.view_of()[0..end]) ?? {
+        c.refuse("400 Bad Request")
+        return
+    }
+    match read_request(head, cfg.allowed_origins) {
+        .Refused { status } => c.refuse(status),
+        .Upgrade { path, accept } => {
+            c.rx_at = end
+            c.tx.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n")
+            c.phase = .Open
+            c.opened = true
+            events.push(.Opened { conn: c.id, peer: c.peer.clone(), path: path.clone() })
+        }
+    }
+}
+
+/// `ws_decode_frame` reports bad UTF-8 in an unfragmented TEXT frame as `Malformed`. Tell it
+/// apart by decoding once more with FIN cleared, which skips that check.
+priv fn only_bad_utf8(rx: [u8], max: u64) -> bool {
+    if rx[0] != 0x81 { return false }
+    let copy: Vec<u8> = rx.to_vec()
+    copy[0] = 0x01
+    http.ws_decode_frame(copy.view_of(), max) is .Frame { .. }
+}
+
+/// Handles one frame. `false` when more bytes are needed or the connection is closing. Anything
+/// that can be refused from the header is refused before the payload arrives.
+priv fn Conn.step(mut c: Conn, mut events: Vec<Event>) -> bool {
+    let rx: [u8] = c.rx.view_range(c.rx_at, c.rx.len())
+    if rx.len < 2 { return false }
+    let opcode: u8 = rx[0] & 0x0f
+    let control: bool = opcode >= 8
+    // A text frame may not interrupt a message, and a continuation needs one.
+    let out_of_order: bool = (opcode == http.WS_OPCODE_TEXT && c.in_message)
+        || (opcode == http.WS_OPCODE_CONTINUATION && !c.in_message)
+    if (rx[1] & 0x80) == 0 || out_of_order {
+        c.fail_with(1002)
+        return false
+    }
+    if opcode == http.WS_OPCODE_BINARY {
+        c.fail_with(1003)
+        return false
+    }
+    let room: u64 = if c.max_message > c.parts.len() { c.max_message - c.parts.len() } else { 0 }
+    let max: u64 = if control { 125 } else { room }
+    match http.ws_decode_frame(rx, max) {
+        .Incomplete => false,
+        .TooLarge { .. } => {
+            c.fail_with(1009)
+            false
+        }
+        .Malformed => {
+            c.fail_with(if only_bad_utf8(rx, max) { 1007 } else { 1002 })
+            false
+        }
+        .Frame { frame, consumed } => {
+            c.rx_at += consumed
+            c.on_frame(frame, mut events)
+            c.phase == .Open
+        }
+    }
+}
+
+priv fn Conn.on_frame(mut c: Conn, move frame: http.WsFrame, mut events: Vec<Event>) {
+    let http.WsFrame { fin, opcode, payload, masked: _ } = move frame
+    if opcode == http.WS_OPCODE_PING {
+        // One pong in the queue at a time, so pings cannot grow it.
+        if c.pong_left == 0 {
+            c.frame(http.WS_OPCODE_PONG, payload.view_of())
+            c.pong_left = c.unsent()
+        }
+    } else if opcode == http.WS_OPCODE_CLOSE {
+        c.close_with(payload.view_of())
+    } else if opcode != http.WS_OPCODE_PONG {
+        let message: std.bytes.Bytes = if !c.in_message && fin {
+            std.bytes.Bytes.from_vec(move payload)
+        } else {
+            c.parts.push_bytes(payload.view_of())
+            c.in_message = !fin
+            if !fin { return }
+            std.mem.replace(mut c.parts, std.bytes.Bytes.new())
+        }
+        let text: str = try { message.into_str()? } catch {
+            std.Malformed { .. } => {
+                c.fail_with(1007)
+                return
+            }
+        }
+        events.push(.Text { conn: c.id, text })
+    }
+}

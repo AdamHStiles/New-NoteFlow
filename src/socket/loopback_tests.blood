@@ -1,0 +1,682 @@
+/// Real sockets on localhost, mostly against `http`'s own `WsConn` client.
+namespace socket
+
+priv struct Stats {
+    opened: u64 = 0,
+    closed: u64 = 0,
+    texts: u64 = 0,
+    peers: Vec<str> = [],
+    paths: Vec<str> = [],
+    slowest_turn_ms: u64 = 0,
+}
+
+/// A little application, driven by what clients send it. Text starting with `_` is ignored.
+fn answer(mut s: Server, events: Vec<Event>, mut open: Set<u64>, cfg: Config, mut stats: Stats) {
+    for e in events {
+        match e {
+            .Opened { conn, peer, path } => {
+                assert open.insert(conn)
+                stats.opened += 1
+                stats.peers.push(peer.clone())
+                stats.paths.push(path.clone())
+            }
+            .Closed { conn } => {
+                assert open.remove(conn)
+                stats.closed += 1
+            }
+            .Text { conn, text } => {
+                assert open.contains(conn)
+                stats.texts += 1
+                if text.starts_with("_") {
+                } else if text.starts_with("all:") {
+                    for other in open.items_view() { s.send(other, text[4..text.len()]) }
+                } else if text.starts_with("big:") {
+                    let size: u64 = std.num.parse_u64(text[4..text.len()]) ?? 0
+                    s.send(conn, "a".repeat(size))
+                } else if text == "trust" {
+                    s.set_max_message(conn, cfg.max_trusted_message_bytes)
+                    s.send(conn, "ok")
+                } else if text == "kick" {
+                    s.disconnect(conn, 4001, "bye")
+                } else if text == "count" {
+                    s.send(conn, "${open.len()}")
+                } else if text.len() > 1000 {
+                    s.send(conn, "got ${text.len()}")
+                } else {
+                    s.send(conn, text)
+                }
+            }
+        }
+    }
+}
+
+/// Runs the application until told to stop and every connection has ended.
+fn serve(cfg: Config, ports: std.sync.Channel<u16>, stop: std.sync.Atomic<bool>) -> Stats
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, PeerLookup } {
+    let stats: Stats = Stats {}
+    try {
+        let s: Server = Server.bind(std.sys.SocketAddr.localhost(0), cfg.clone())?
+        defer s.close()
+        let _ = ports.try_send(s.port())
+        let open: Set<u64> = Set.new()
+        let events: Vec<Event> = []
+        let give_up: u64 = std.sys.Clock.now() + 50_000_000_000
+        while !stop.load(.Acquire) || (s.sockets() > 0 && std.sys.Clock.now() < give_up) {
+            events.clear()
+            let before: u64 = std.sys.Clock.now()
+            s.turn(100_000_000, mut events)?
+            answer(mut s, events, mut open, cfg, mut stats)
+            // Turns that waited say nothing about the cost of one.
+            if events.len() > 0 {
+                stats.slowest_turn_ms = std.num.max(stats.slowest_turn_ms, (std.sys.Clock.now() - before) / 1_000_000)
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => assert false,
+    }
+    stats
+}
+
+fn with_server(cfg: Config, client: u16 -> bool) -> Stats
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, PeerLookup } {
+    let ports: std.sync.Channel<u16> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move ports)
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let passed: bool = false
+    let stats: Stats = Stats {}
+    scope {
+        let server = fork { serve(cfg, ports, stop) }
+        passed = client(ports.recv() ?? 0)
+        stop.store(true, .Release)
+        stats = server.join_ok()
+    }
+    assert passed
+    stats
+}
+
+fn done(r: Option<()>) -> bool { r.is_some() }
+
+fn dial(port: u16) -> http.WsConn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { http.WsConnError } {
+    let big: http.WsClientConfig = http.WsClientConfig { max_frame_bytes: 40_000_000, max_message_bytes: 40_000_000 }
+    let cfg: http.WsDialConfig = http.WsDialConfig { allow_insecure: true, allow_private_ips: true, client: big }
+    http.WsConn.connect("ws://127.0.0.1:${port}/room", [], .None, cfg)?
+}
+
+fn deadline() -> u64 needs { std.sys.Clock } { http.read_deadline(std.sys.Clock.now(), 30_000) }
+
+/// The next text message, skipping heartbeats. "closed N" once the server closes.
+fn next_text(mut c: http.WsConn) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { http.WsConnError } {
+    let dl: u64 = deadline()
+    loop {
+        let .Some(ev) = c.next_event(dl)? else { return "ended" }
+        match ev {
+            .Message(m) => if m is .Text(t) { return t.clone() },
+            .Closed(closed) => {
+                let code: u16 = if closed is .Clean(close) && close is .Status { code, .. } { code } else { 0 }
+                return "closed $code"
+            }
+            .Opened { .. } | .Ping(_) | .Pong(_) => {}
+        }
+    }
+}
+
+fn ask(mut c: http.WsConn, text: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { http.WsConnError } {
+    c.send_text(text, deadline())?
+    next_text(mut c)?
+}
+
+/// Waits until the server counts `want` open connections.
+fn wait_for_count(mut c: http.WsConn, want: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { http.WsConnError } {
+    let give_up: u64 = deadline()
+    while ask(mut c, "count")? != "$want" {
+        assert std.sys.Clock.now() < give_up
+        std.time.sleep(std.time.millis(10))
+    }
+}
+
+const UPGRADE: str = "GET /raw HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+
+/// Sends `request` on a plain socket and returns it with the start of the reply.
+fn raw_request(addr: std.sys.SocketAddr, request: str) -> (std.os.Fd, str)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Net.connect(addr, .None)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let head: Vec<u8> = std.bytes.of_str(request)
+    std.sys.Net.send(fd, head.view_of())?
+    let reply: std.bytes.Bytes = std.bytes.Bytes.new()
+    // A byte at a time, so that nothing after the head is taken.
+    loop {
+        if std.sys.Net.recv_upto(fd, mut reply, 1)? == 0 { break }
+        if std.text.from_utf8_lossy(reply.view_of()).ends_with("\r\n\r\n") { break }
+    }
+    (fd, std.text.from_utf8_lossy(reply.view_of()))
+}
+
+/// A handshaken client that does nothing unless told to.
+fn raw_open(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let (fd, reply) = raw_request(std.sys.SocketAddr.localhost(port), UPGRADE)?
+    assert reply.starts_with("HTTP/1.1 101 ")
+    fd
+}
+
+fn masked_text(text: str) -> Vec<u8> {
+    let body: Vec<u8> = std.bytes.of_str(text)
+    std.bytes.Bytes.into_vec(http.ws_encode_frame(true, http.WS_OPCODE_TEXT, body.view_of(), .Some([1u8, 2, 3, 4])))
+}
+
+fn raw_say(fd: std.os.Fd, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let data: Vec<u8> = masked_text(text)
+    std.sys.Net.send(fd, data.view_of())?
+}
+
+fn both_ways(port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { http.WsConnError } {
+    let a: http.WsConn = dial(port)?
+    defer a.abort()
+    let b: http.WsConn = dial(port)?
+    defer b.abort()
+    assert ask(mut a, "hello é")? == "hello é"
+    assert ask(mut b, "all:to you both")? == "to you both"
+    assert next_text(mut a)? == "to you both"
+    assert ask(mut a, "big:5000000")?.len() == 5_000_000
+    assert ask(mut a, "kick")? == "closed 4001"
+    wait_for_count(mut b, 1)?
+}
+
+fn many_idle(port: u16, mut idle: Vec<http.WsConn>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { http.WsConnError } {
+    let started: u64 = std.sys.Clock.now()
+    for i in 0..500 { idle.push_linear(dial(port)?) }
+    let _ = dbg((std.sys.Clock.now() - started) / 1_000_000)
+    let busy: http.WsConn = dial(port)?
+    defer busy.abort()
+    let began: u64 = std.sys.Clock.now()
+    for i in 0..200 { assert ask(mut busy, "m")? == "m" }
+    // Microseconds for a round trip with 500 idle connections beside it.
+    let _ = dbg((std.sys.Clock.now() - began) / 200 / 1000)
+    assert ask(mut busy, "all:to all")? == "to all"
+}
+
+fn idle_and_broadcast(port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    {
+    let idle: Vec<http.WsConn> = Vec.new_linear<http.WsConn>()
+    let got: u64 = 0
+    let tried: Result<(), http.WsConnError> = try {
+        many_idle(port, mut idle)?
+        while idle.len_linear() > 0 {
+            let c: http.WsConn = idle.pop_linear() ?? break
+            defer c.abort()
+            if next_text(mut c)? == "to all" { got += 1 }
+        }
+        Result<(), http.WsConnError>.Ok(())
+    } catch {
+        err => Result<(), http.WsConnError>.Err(err),
+    }
+    idle.drain_with { move c => c.abort() }
+    assert tried.is_ok() && got == 500
+}
+
+/// Sends 60 kB to everyone until the client that never reads has been dropped, and fails if
+/// anyone else was held up.
+fn talk_past_a_stuck_client(port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { std.sys.IoError, http.WsConnError } {
+    let stuck: std.os.Fd = raw_open(port)?
+    defer std.sys.Net.close_quiet(move stuck)
+    let live: http.WsConn = dial(port)?
+    defer live.abort()
+    assert ask(mut live, "count")? == "2"
+    let message: str = "all:${"x".repeat(60_000)}"
+    let slowest: u64 = 0
+    let give_up: u64 = deadline()
+    loop {
+        for i in 0..20 {
+            let at: u64 = std.sys.Clock.now()
+            assert ask(mut live, message)?.len() == 60_000
+            slowest = std.num.max(slowest, std.sys.Clock.now() - at)
+        }
+        if ask(mut live, "count")? == "1" { break }
+        assert std.sys.Clock.now() < give_up
+    }
+    assert slowest < 2_000_000_000
+}
+
+fn outlast_a_stalled_client(port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { std.sys.IoError, http.WsConnError } {
+    let stuck: std.os.Fd = raw_open(port)?
+    defer std.sys.Net.close_quiet(move stuck)
+    let live: http.WsConn = dial(port)?
+    defer live.abort()
+    // Far more than the kernel will buffer, and well inside the queue limit.
+    raw_say(stuck, "big:20000000")?
+    wait_for_count(mut live, 1)?
+}
+
+/// Sends small messages as fast as the socket takes them, counting them.
+fn flood(port: u16, stop: std.sync.Atomic<bool>, sent: std.sync.Atomic<u64>) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = raw_open(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    let batch: Vec<u8> = []
+    let one: Vec<u8> = masked_text("_")
+    for i in 0..2000 {
+        for b in one { batch.push(b) }
+    }
+    while !stop.load(.Acquire) {
+        std.sys.Net.send(fd, batch.view_of())?
+        let _ = sent.fetch_add(2000, .Release)
+    }
+}
+
+fn talk_past_a_flood(port: u16, sent: std.sync.Atomic<u64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { http.WsConnError } {
+    let live: http.WsConn = dial(port)?
+    defer live.abort()
+    let give_up: u64 = deadline()
+    while sent.load(.Acquire) < 20_000 { assert std.sys.Clock.now() < give_up }
+    let before: u64 = sent.load(.Acquire)
+    let slowest: u64 = 0
+    for i in 0..100 {
+        let at: u64 = std.sys.Clock.now()
+        assert ask(mut live, "m")? == "m"
+        slowest = std.num.max(slowest, std.sys.Clock.now() - at)
+    }
+    // Still flooding while we were being served.
+    while sent.load(.Acquire) == before { assert std.sys.Clock.now() < give_up }
+    let _ = dbg(slowest / 1000)
+    assert slowest < 2_000_000_000
+}
+
+/// Clients that ask for a lot and vanish, so the server writes to reset sockets.
+fn reset_many(port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { std.sys.IoError, http.WsConnError } {
+    for i in 0..20 {
+        let fd: std.os.Fd = raw_open(port)?
+        defer std.sys.Net.close_quiet(move fd)
+        let size: u64 = if i % 2 == 0 { 100 } else { 5_000_000 }
+        raw_say(fd, "big:$size")?
+        if i % 4 >= 2 { std.time.sleep(std.time.millis(5)) }
+        // Closing with a reply unread makes the kernel send a reset.
+    }
+    let live: http.WsConn = dial(port)?
+    defer live.abort()
+    wait_for_count(mut live, 1)?
+}
+
+fn send_twenty_megabytes(port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { http.WsConnError } {
+    let c: http.WsConn = dial(port)?
+    defer c.abort()
+    assert ask(mut c, "trust")? == "ok"
+    let text: str = "a".repeat(20_000_000)
+    let started: u64 = std.sys.Clock.now()
+    assert ask(mut c, text)? == "got 20000000"
+    let took: u64 = (std.sys.Clock.now() - started) / 1_000_000
+    let _ = dbg(took)
+    assert took < 10_000
+}
+
+fn is_refused(port: u16) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let (fd, reply) = raw_request(std.sys.SocketAddr.localhost(port), UPGRADE)?
+    std.sys.Net.close_quiet(move fd)
+    reply.starts_with("HTTP/1.1 503 ")
+}
+
+/// With room for three: the fourth is turned away, and gets in once one has left.
+fn fill_up(port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { std.sys.IoError, http.WsConnError } {
+    let a: http.WsConn = dial(port)?
+    defer a.abort()
+    let b: http.WsConn = dial(port)?
+    defer b.abort()
+    let c: std.os.Fd = raw_open(port)?
+    defer std.sys.Net.close_quiet(move c)
+    // More than are kept to be answered politely, all refused without an event.
+    for i in 0..40 { assert is_refused(port)? }
+    assert ask(mut a, "count")? == "3"
+    std.sys.Net.shutdown_write(c)?
+    wait_for_count(mut a, 2)?
+    let d: http.WsConn = dial(port)?
+    defer d.abort()
+    assert ask(mut d, "count")? == "3"
+}
+
+test "loopback: messages both ways with http.WsConn, a 5 MB reply and a broadcast" {
+    provide { tls.Disabled } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.PoolTasks, PeerLookup } {
+        let stats: Stats = with_server(Config {}) { port => done(try both_ways(port)) }
+        assert stats.opened == 2 && stats.closed == 2
+        assert stats.peers == ["127.0.0.1", "127.0.0.1"] && stats.paths == ["/room", "/room"]
+    }
+    }
+}
+
+test "loopback: 500 idle clients" {
+    provide { tls.Disabled } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.PoolTasks, PeerLookup } {
+        let stats: Stats = with_server(Config { max_per_ip: 1000 }) { port => {
+            idle_and_broadcast(port)
+            true
+        } }
+        assert stats.opened == 501 && stats.closed == 501
+        let _ = dbg(stats.slowest_turn_ms)
+    }
+    }
+}
+
+test "loopback: a client over its queue limit is dropped without delaying others" {
+    provide { tls.Disabled } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.PoolTasks, PeerLookup } {
+        let cfg: Config = Config { max_queued_bytes: 1_000_000 }
+        let stats: Stats = with_server(cfg) { port => done(try talk_past_a_stuck_client(port)) }
+        assert stats.opened == 2 && stats.closed == 2
+    }
+    }
+}
+
+test "loopback: a client that takes nothing is dropped after the stall time" {
+    provide { tls.Disabled } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.PoolTasks, PeerLookup } {
+        let cfg: Config = Config { stall_timeout_ns: 500_000_000 }
+        let stats: Stats = with_server(cfg) { port => done(try outlast_a_stalled_client(port)) }
+        assert stats.opened == 2 && stats.closed == 2
+    }
+    }
+}
+
+test "loopback: a client that never stops sending does not starve another" {
+    provide { tls.Disabled } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.PoolTasks, PeerLookup } {
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        let sent: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+        let stats: Stats = with_server(Config {}) { port =>
+            scope {
+                let flooder = fork { try flood(port, stop, sent) }
+                let tried: Result<(), http.WsConnError> = try {
+                    talk_past_a_flood(port, sent)?
+                    Result<(), http.WsConnError>.Ok(())
+                } catch {
+                    err => Result<(), http.WsConnError>.Err(err),
+                }
+                stop.store(true, .Release)
+                let flooded: Result<(), std.sys.IoError> = flooder.join_ok()
+                tried.is_ok() && flooded.is_ok()
+            }
+        }
+        assert stats.opened == 2 && stats.closed == 2
+    }
+    }
+}
+
+test "loopback: writing to reset sockets harms nothing" {
+    provide { tls.Disabled } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.PoolTasks, PeerLookup } {
+        let stats: Stats = with_server(Config {}) { port => done(try reset_many(port)) }
+        assert stats.opened == 21 && stats.closed == 21
+    }
+    }
+}
+
+test "loopback: a 20 MB message from a trusted client" {
+    provide { tls.Disabled } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.PoolTasks, PeerLookup } {
+        let stats: Stats = with_server(Config {}) { port => done(try send_twenty_megabytes(port)) }
+        assert stats.closed == 1
+        let _ = dbg(stats.slowest_turn_ms)
+    }
+    }
+}
+
+test "loopback: at the connection limit newcomers are refused and the rest served" {
+    provide { tls.Disabled } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.PoolTasks, PeerLookup } {
+        let stats: Stats = with_server(Config { max_connections: 3 }) { port => done(try fill_up(port)) }
+        assert stats.opened == 4 && stats.closed == 4
+    }
+    }
+}
+
+test "loopback: the same limit holds for one address" {
+    provide { tls.Disabled } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.PoolTasks, PeerLookup } {
+        let stats: Stats = with_server(Config { max_per_ip: 3 }) { port => done(try fill_up(port)) }
+        assert stats.opened == 4 && stats.closed == 4
+    }
+    }
+}
+
+/// Everything the server sends until it ends the stream.
+fn read_to_end(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    let all: std.bytes.Bytes = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut all, 4096)? > 0 {}
+    std.bytes.Bytes.into_vec(move all)
+}
+
+/// A client still sending what was refused must get the answer, not a reset, and then the end
+/// of the stream at once.
+fn refused_mid_send(port: u16) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let started: u64 = std.sys.Clock.now()
+    let (fd, reply) = raw_request(std.sys.SocketAddr.localhost(port), "GET / HTTP/1.1\r\nHost: x\r\n\r\n")?
+    defer std.sys.Net.close_quiet(move fd)
+    assert reply.starts_with("HTTP/1.1 400 ")
+    assert read_to_end(fd)? == std.bytes.of_str("400 Bad Request\n")
+
+    let big: std.os.Fd = raw_open(port)?
+    defer std.sys.Net.close_quiet(move big)
+    let data: Vec<u8> = masked_text("a".repeat(1_000_000))
+    std.sys.Net.send(big, data.view_of())?
+    // Close, status 1009.
+    assert read_to_end(big)? == [0x88u8, 2, 0x03, 0xf1]
+    // Well inside the 5 s a client has to hang up.
+    assert std.sys.Clock.now() - started < 4_000_000_000
+}
+
+test "loopback: a refused client gets the answer and the end of the stream, not a reset" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks, PeerLookup } {
+        let stats: Stats = with_server(Config {}) { port => done(try refused_mid_send(port)) }
+        assert stats.opened == 1 && stats.closed == 1
+    }
+}
+
+/// Writes fail as on a broken connection while reads go on working.
+priv layer Unwritable: std.sys.Net needs { std.sys.Net } {
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.BrokenPipe, "")
+    }
+    ..
+}
+
+test "loopback: a connection that cannot be written to is dropped" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, PeerLookup } {
+        provide { Unwritable } {
+            let s: Server = Server.bind(std.sys.SocketAddr.localhost(0), Config {})?
+            defer s.close()
+            let fd: std.os.Fd = send_upgrade(s.port())?
+            defer std.sys.Net.close_quiet(move fd)
+            let events: Vec<Event> = []
+            let give_up: u64 = std.sys.Clock.now() + 10_000_000_000
+            while events.len() < 2 && std.sys.Clock.now() < give_up { s.turn(10_000_000, mut events)? }
+            assert events == [.Opened { conn: 2, peer: "127.0.0.1", path: "/raw" }, .Closed { conn: 2 }]
+            assert s.sockets() == 0
+        }
+    }
+}
+
+test "loopback: an IPv6 peer is named" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, PeerLookup } {
+        let s: Server = Server.bind(std.sys.SocketAddr.localhost_v6(0), Config {})?
+        defer s.close()
+        let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost_v6(s.port()), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let head: Vec<u8> = std.bytes.of_str(UPGRADE)
+        std.sys.Net.send(fd, head.view_of())?
+        let events: Vec<Event> = []
+        let give_up: u64 = std.sys.Clock.now() + 10_000_000_000
+        while events.len() == 0 && std.sys.Clock.now() < give_up { s.turn(100_000_000, mut events)? }
+        assert events == [.Opened { conn: 2, peer: "::1", path: "/raw" }]
+    }
+}
+
+/// The delay lets the turn get to waiting first. It passes either way.
+fn wake_later(waker: std.sys.Waker) -> bool needs { std.tasks.Tasks } {
+    let slept: Result<(), std.tasks.Cancelled> = try std.tasks.sleep(std.time.millis(50))
+    waker.wake()
+    slept.is_ok()
+}
+
+test "loopback: another task ends a turn early with the waker" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.PoolTasks, PeerLookup } {
+        let s: Server = Server.bind(std.sys.SocketAddr.localhost(0), Config {})?
+        defer s.close()
+        let waker: std.sys.Waker = s.waker()?
+        defer waker.release()
+        let events: Vec<Event> = []
+        scope {
+            let other = fork { wake_later(waker) }
+            let started: u64 = std.sys.Clock.now()
+            let turned: bool = (try s.turn(30_000_000_000, mut events)).is_ok()
+            let took: u64 = std.sys.Clock.now() - started
+            assert other.join_ok()
+            assert turned && took < 10_000_000_000
+        }
+        // A wake between turns is not lost.
+        waker.wake()
+        let started: u64 = std.sys.Clock.now()
+        s.turn(30_000_000_000, mut events)?
+        assert std.sys.Clock.now() - started < 10_000_000_000 && events == []
+    }
+}
+
+/// Reads until the server closes, and returns what it said last.
+fn hear_goodbye(port: u16, ready: std.sync.Atomic<u64>) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    try {
+        let c: http.WsConn = dial(port)?
+        defer c.abort()
+        let _ = ready.fetch_add(1, .Release)
+        assert next_text(mut c)? == "last words"
+        next_text(mut c)?
+    } catch {
+        http.WsConnError.Protocol(_) | http.WsConnError.Transport(_) => "failed",
+    }
+}
+
+fn send_upgrade(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let head: Vec<u8> = std.bytes.of_str(UPGRADE)
+    std.sys.Net.send(fd, head.view_of())?
+    fd
+}
+
+/// Serves until all three are in, then queues 20 MB for the one on `/raw` and a short message
+/// for the others.
+fn queue_goodbyes(mut s: Server, ready: std.sync.Atomic<u64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, PeerLookup } fails { std.sys.IoError } {
+    let events: Vec<Event> = []
+    let give_up: u64 = deadline()
+    while (events.len() < 3 || ready.load(.Acquire) < 2) && std.sys.Clock.now() < give_up {
+        s.turn(10_000_000, mut events)?
+    }
+    for e in events {
+        if e is .Opened { conn, path, .. } {
+            s.send(conn, if path == "/raw" { "a".repeat(20_000_000) } else { "last words" })
+        }
+    }
+}
+
+test "loopback: shutdown says goodbye after what is queued, within its time limit" {
+    provide { tls.Disabled } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.PoolTasks, PeerLookup } {
+        let s: Server = Server.bind(std.sys.SocketAddr.localhost(0), Config {})?
+        let port: u16 = s.port()
+        let ready: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+        scope {
+            let first = fork { hear_goodbye(port, ready) }
+            let second = fork { hear_goodbye(port, ready) }
+            // One more never reads its 20 MB, and must not hold the shutdown up.
+            let stuck: Option<std.os.Fd> = try send_upgrade(port)
+            defer if move stuck is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+            let queued: Option<()> = try queue_goodbyes(mut s, ready)
+            let started: u64 = std.sys.Clock.now()
+            s.shutdown(1_000_000_000)
+            let took: u64 = std.sys.Clock.now() - started
+            let heard: (str, str) = (first.join_ok(), second.join_ok())
+            assert queued.is_some() && took >= 900_000_000 && took < 10_000_000_000
+            assert heard.0 == "closed 1001" && heard.1 == "closed 1001"
+        }
+        let again: Option<std.os.Fd> = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+        let listening: bool = again is .Some(_)
+        if move again is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+        assert !listening
+    }
+    }
+}
+
+@derive(Copy)
+priv struct Starvation {
+    starved: bool = true,
+    attempts: u64 = 0,
+}
+
+/// `accept` fails as it does when the process is out of file descriptors, while `starved`.
+priv layer Starved(move state: std.sync.Shared<std.sync.Mutex<Starvation>>): std.sys.Net needs { std.sys.Net } {
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let starved: bool = std.sync.Shared.with_mutex<Starvation, bool>(state, |mut st: Starvation| -> bool {
+            st.attempts += 1
+            st.starved
+        })
+        if starved { fail std.sys.io_of(std.os.EMFILE, "") }
+        std.sys.Net.accept_nonblocking(listener)?
+    }
+    ..
+}
+
+priv fn attempts(state: view std.sync.Shared<std.sync.Mutex<Starvation>>) -> u64 {
+    std.sync.Shared.with_mutex<Starvation, u64>(state, |mut st: Starvation| -> u64 { st.attempts })
+}
+
+priv fn relieve(state: view std.sync.Shared<std.sync.Mutex<Starvation>>) {
+    std.sync.Shared.with_mutex<Starvation, ()>(state, |mut st: Starvation| { st.starved = false })
+}
+
+test "loopback: out of file descriptors, accepting pauses instead of spinning" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, PeerLookup } {
+        let state: std.sync.Shared<std.sync.Mutex<Starvation>> = std.sync.Shared.new_mutex<Starvation>(Starvation {})
+        defer std.sync.Shared.release_mutex<Starvation>(move state)
+        provide { Starved(state.share()) } {
+            let s: Server = Server.bind(std.sys.SocketAddr.localhost(0), Config {})?
+            defer s.close()
+            let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(s.port()), .None)?
+            defer std.sys.Net.close_quiet(move fd)
+            let head: Vec<u8> = std.bytes.of_str(UPGRADE)
+            std.sys.Net.send(fd, head.view_of())?
+            let events: Vec<Event> = []
+            let turns: u64 = 0
+            let until: u64 = std.sys.Clock.now() + 500_000_000
+            while std.sys.Clock.now() < until {
+                s.turn(500_000_000, mut events)?
+                turns += 1
+            }
+            // One try for each pause of 100 ms.
+            assert attempts(state) >= 2 && attempts(state) <= 7 && turns <= 15
+            assert events == []
+            relieve(state)
+            let give_up: u64 = std.sys.Clock.now() + 10_000_000_000
+            while events.len() == 0 && std.sys.Clock.now() < give_up { s.turn(100_000_000, mut events)? }
+            assert events.len() == 1
+        }
+    }
+}

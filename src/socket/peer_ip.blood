@@ -1,0 +1,43 @@
+/// The address at the other end of a socket, which `std.sys.Net` does not offer.
+namespace socket
+
+/// `struct sockaddr_storage` as Linux fills it, up to the end of an IPv6 address. Numbers are
+/// in network byte order.
+@repr(C)
+priv struct RawAddress {
+    family: u16,
+    port: u16,
+    /// The IPv4 address, or the IPv6 flow label.
+    word: u32,
+    ip0: u32,
+    ip1: u32,
+    ip2: u32,
+    ip3: u32,
+    rest: [u8; 104],
+}
+
+/// The one C call this package makes. Provide it at the root, beside `std.sys.Net.Live`.
+pub shareable extern service PeerLookup {
+    fn getpeername(fd: i32, mut addr: RawAddress, mut len: u32) -> i32 fails { std.os.Errno } = "getpeername";
+}
+
+/// The peer's IP address as text. Empty when there is none to give: the socket is simulated,
+/// or the peer has already gone.
+priv fn peer_ip(fd: std.os.Fd) -> str needs { std.sys.Net, PeerLookup } {
+    if std.sys.Net.native_fd(fd) is .None { return "" }
+    let a: RawAddress = RawAddress { family: 0, port: 0, word: 0, ip0: 0, ip1: 0, ip2: 0, ip3: 0, rest: [0u8; 104] }
+    let len: u32 = 128
+    let failed: bool = false
+    try {
+        let _ = PeerLookup.getpeername(fd.borrow().raw_fd(), mut a, mut len)?
+    } catch {
+        std.os.Errno { .. } => failed = true,
+    }
+    if failed { return "" }
+    // AF_INET and AF_INET6.
+    if a.family == 2 { return std.sys.Ipv4Addr.from_bits(std.os.htonl(a.word)).text() }
+    if a.family != 10 { return "" }
+    let hi: u64 = (std.os.htonl(a.ip0).to_u64() << 32) | std.os.htonl(a.ip1).to_u64()
+    let lo: u64 = (std.os.htonl(a.ip2).to_u64() << 32) | std.os.htonl(a.ip3).to_u64()
+    std.sys.Ipv6Addr { hi, lo }.text()
+}

@@ -1,0 +1,324 @@
+/// One event loop over `std.sys.Net` and `Poll`, so it also runs under `std.sim`.
+namespace socket
+
+priv const LISTENER: u64 = 0
+priv const WAKER: u64 = 1
+priv const FIRST_ID: u64 = 2
+priv const READ_BYTES: u64 = 65536
+priv const ACCEPTS_PER_TURN: u64 = 64
+/// Sockets over the limits kept long enough to be told so.
+priv const MAX_REFUSING: u64 = 32
+/// How long to leave the listener alone after `accept` fails, as it does when the process is
+/// out of file descriptors.
+priv const ACCEPT_PAUSE_NS: u64 = 100_000_000
+
+priv struct Peer {
+    id: u64,
+    conn: Conn,
+    ip: str,
+    /// Counts against the connection limits.
+    admitted: bool,
+    watching_write: bool,
+    /// Already listed in `Server.dirty`.
+    dirty: bool,
+}
+
+pub linear struct Server {
+    priv cfg: Config,
+    priv poll: std.sys.Poller,
+    /// Holds the listener until `shutdown` closes it.
+    priv listener: Vec<std.os.Fd>,
+    priv port: u16,
+    /// `fds[i]` is the socket of `peers[i]`.
+    priv fds: Vec<std.os.Fd>,
+    priv peers: Vec<Peer>,
+    priv slots: Map<u64, u64>,
+    priv per_ip: Map<str, u64>,
+    priv admitted: u64,
+    priv next_id: u64,
+    /// Connections with something to write or to end.
+    priv dirty: Vec<u64>,
+    priv accept_after: Option<u64>,
+    priv next_tick: u64,
+    priv ready: Vec<std.sys.PollEvent>,
+    priv buf: std.bytes.Bytes,
+}
+
+pub fn Server.bind(addr: std.sys.SocketAddr, move cfg: Config) -> Server
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 1024 })?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port: u16 = std.sys.Net.local_port(listener)?
+    let poll: std.sys.Poller = std.sys.Poll.open()?
+    errdefer ignore(try std.sys.Poll.close(mut poll))
+    watch_listener(mut poll, listener)?
+    let listeners: Vec<std.os.Fd> = Vec.new_linear<std.os.Fd>()
+    listeners.push_linear(move listener)
+    Server {
+        cfg: move cfg,
+        poll,
+        listener: move listeners,
+        port,
+        fds: Vec.new_linear<std.os.Fd>(),
+        peers: [],
+        slots: Map.new(),
+        per_ip: Map.new(),
+        admitted: 0,
+        next_id: FIRST_ID,
+        dirty: [],
+        accept_after: .None,
+        next_tick: 0,
+        ready: [],
+        buf: std.bytes.Bytes.with_capacity(READ_BYTES),
+    }
+}
+
+pub fn Server.port(s: Server) -> u16 { s.port }
+
+/// Sockets held, including any still shaking hands or closing.
+pub fn Server.sockets(s: Server) -> u64 { s.peers.len() }
+
+/// Another task calls `wake` on this to end a `turn` early, then `release`.
+pub fn Server.waker(mut s: Server) -> std.sys.Waker fails { std.sys.IoError } {
+    s.poll.waker(std.sys.Token { raw: WAKER })?
+}
+
+/// For cleaning up: the descriptor is closed next, which is all there is left to do.
+priv fn ignore(_result: Result<(), std.sys.IoError>) {}
+
+priv fn watch_listener(mut poll: std.sys.Poller, listener: std.os.Fd) needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.register(mut poll, listener.borrow().raw_fd(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+}
+
+/// Queues `text` for `conn`. The next `turn` writes it.
+pub fn Server.send(mut s: Server, conn: u64, text: str) {
+    let i: u64 = s.slots.get(conn) ?? return
+    s.peers[i].conn.send(text, s.cfg)
+    s.mark(i)
+}
+
+/// Closes `conn` once what is queued for it has been written.
+pub fn Server.disconnect(mut s: Server, conn: u64, code: u16, reason: str) {
+    let i: u64 = s.slots.get(conn) ?? return
+    s.peers[i].conn.disconnect(code, reason)
+    s.mark(i)
+}
+
+/// The largest message `conn` may send from now on.
+pub fn Server.set_max_message(mut s: Server, conn: u64, bytes: u64) {
+    let i: u64 = s.slots.get(conn) ?? return
+    s.peers[i].conn.set_max_message(bytes, s.cfg)
+}
+
+priv fn Server.mark(mut s: Server, i: u64) {
+    if !s.peers[i].dirty {
+        s.peers[i].dirty = true
+        s.dirty.push(s.peers[i].id)
+    }
+}
+
+/// Waits up to `max_wait_ns` for something to happen, does all the I/O that is ready and
+/// appends what came of it to `events`. It may return sooner with nothing, to run its timers.
+pub fn Server.turn(mut s: Server, max_wait_ns: u64, mut events: Vec<Event>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, PeerLookup } fails { std.sys.IoError } {
+    let before: u64 = events.len()
+    let now: u64 = std.sys.Clock.now()
+    s.settle(now, mut events)
+    if s.accept_after is .Some(at) && now >= at && s.listener.len_linear() > 0 {
+        watch_listener(mut s.poll, s.listener.view_linear()[0])?
+        s.accept_after = .None
+    }
+
+    let wait: u64 = if events.len() > before { 0 } else { max_wait_ns }
+    if s.peers.len() > 0 { wait = std.num.min(wait, until(s.next_tick, now)) }
+    if s.accept_after is .Some(at) { wait = std.num.min(wait, until(at, now)) }
+    let _ = std.sys.Poll.wait(mut s.poll, mut s.ready, .Some(wait))?
+
+    now = std.sys.Clock.now()
+    let accept: bool = false
+    for e in 0..s.ready.len() {
+        let ev: std.sys.PollEvent = s.ready[e]
+        if ev.token.raw == LISTENER {
+            accept = true
+        } else if s.slots.lookup(ev.token.raw) is .Some(i) {
+            if ev.readable || ev.hangup || ev.error { s.read(i, now, mut events) }
+            s.mark(i)
+        }
+    }
+    if accept { s.accept(now)? }
+    if now >= s.next_tick {
+        for i in 0..s.peers.len() {
+            if s.peers[i].conn.tick(now, s.cfg) { s.mark(i) }
+        }
+        s.next_tick = now.saturating_add(tick_interval(s.cfg))
+    }
+    s.settle(now, mut events)
+}
+
+priv fn until(at: u64, now: u64) -> u64 { if at > now { at - now } else { 0 } }
+
+/// Often enough that no time limit is overrun by more than a quarter, and no more than needed.
+priv fn tick_interval(cfg: Config) -> u64 {
+    let shortest: u64 = std.num.min(cfg.handshake_timeout_ns, cfg.ping_interval_ns)
+    shortest = std.num.min(shortest, std.num.min(cfg.silence_timeout_ns, cfg.stall_timeout_ns))
+    shortest = std.num.min(shortest, cfg.close_timeout_ns)
+    std.num.clamp(shortest / 4, 1_000_000, 1_000_000_000)
+}
+
+priv fn Server.accept(mut s: Server, now: u64)
+    needs { std.sys.Net, std.sys.Poll, PeerLookup } fails { std.sys.IoError } {
+    if s.listener.len_linear() == 0 { return }
+    for n in 0..ACCEPTS_PER_TURN {
+        let failed: bool = false
+        let fd: std.os.Fd = try { std.sys.Net.accept_nonblocking(s.listener.view_linear()[0])? } catch {
+            std.sys.IoError { kind, path: _ } => {
+                failed = !(kind is .WouldBlock)
+                if failed {
+                    // Ready but unacceptable would wake every `wait` at once.
+                    std.sys.Poll.deregister(mut s.poll, s.listener.view_linear()[0].borrow().raw_fd())?
+                    s.accept_after = .Some(now + ACCEPT_PAUSE_NS)
+                }
+                return
+            }
+        }
+        s.admit(move fd, now)
+    }
+}
+
+priv fn Server.admit(mut s: Server, move fd: std.os.Fd, now: u64)
+    needs { std.sys.Net, std.sys.Poll, PeerLookup } {
+    let ip: str = peer_ip(fd)
+    let from_ip: u64 = s.per_ip.get(ip) ?? 0
+    let admitted: bool = s.admitted < s.cfg.max_connections && from_ip < s.cfg.max_per_ip
+    let id: u64 = s.next_id
+    s.next_id += 1
+    let watched: bool = (admitted || s.peers.len() - s.admitted < MAX_REFUSING)
+        && (try std.sys.Poll.register(mut s.poll, fd.borrow().raw_fd(), std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))).is_ok()
+    if !watched {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    let conn: Conn = Conn.new(id, ip.clone(), now, s.cfg)
+    if admitted {
+        s.admitted += 1
+        s.per_ip.insert(ip.clone(), from_ip + 1)
+    } else {
+        conn.refuse("503 Service Unavailable")
+    }
+    let i: u64 = s.peers.len()
+    s.slots.insert(id, i)
+    s.fds.push_linear(move fd)
+    s.peers.push(Peer { id, conn: move conn, ip: move ip, admitted, watching_write: false, dirty: false })
+    s.mark(i)
+}
+
+priv fn Server.read(mut s: Server, i: u64, now: u64, mut events: Vec<Event>) needs { std.sys.Net } {
+    if s.peers[i].conn.phase() == .Dead { return }
+    s.buf.clear()
+    // One read per turn: a client that never stops sending is served in turn with the others.
+    match try std.sys.Net.recv_upto(s.fds.view_linear()[i], mut s.buf, READ_BYTES) {
+        .Ok(n) => if n == 0 { s.peers[i].conn.die() } else { s.peers[i].conn.feed(s.buf.view_of(), now, s.cfg, mut events) },
+        .Err(e) => if !(e.kind is .WouldBlock) { s.peers[i].conn.die() },
+    }
+}
+
+/// Writes what is queued for the marked connections and drops the ones that are over.
+priv fn Server.settle(mut s: Server, now: u64, mut events: Vec<Event>) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        let id: u64 = s.dirty.pop() ?? break
+        let i: u64 = s.slots.get(id) ?? continue
+        s.peers[i].dirty = false
+        s.write(i, now)
+        s.peers[i].conn.report(mut events)
+        if s.peers[i].conn.phase() == .Dead { s.remove(i) }
+    }
+}
+
+priv fn Server.write(mut s: Server, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    if s.peers[i].conn.phase() == .Dead { return }
+    let lost: bool = false
+    if s.peers[i].conn.unsent() > 0 {
+        let n: u64 = try {
+            std.sys.Net.send_from(s.fds.view_linear()[i], s.peers[i].conn.tx(), s.peers[i].conn.tx_at())?
+        } catch {
+            std.sys.IoError { kind, path: _ } => {
+                lost = !(kind is .WouldBlock)
+                0
+            }
+        }
+        s.peers[i].conn.wrote(n, now)
+    }
+    if s.peers[i].conn.wants_shutdown() {
+        // The client sees our close and then the end of the stream, while we still take in
+        // what it had on the way: closing outright would reset it and lose the close.
+        lost = lost || (try std.sys.Net.shutdown_write(s.fds.view_linear()[i])).is_err()
+        s.peers[i].conn.shut(now, s.cfg)
+    }
+    let want_write: bool = s.peers[i].conn.unsent() > 0
+    if !lost && want_write != s.peers[i].watching_write {
+        let interest: std.sys.Interest = if want_write {
+            std.sys.Interest.of(.Readable).with(.Writable)
+        } else {
+            std.sys.Interest.of(.Readable)
+        }
+        let token: std.sys.Token = std.sys.Token { raw: s.peers[i].id }
+        lost = (try std.sys.Poll.modify(mut s.poll, s.fds.view_linear()[i].borrow().raw_fd(), token, interest)).is_err()
+        s.peers[i].watching_write = want_write
+    }
+    if lost { s.peers[i].conn.die() }
+}
+
+priv fn Server.remove(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let last: u64 = s.peers.len() - 1
+    s.fds.swap(i, last)
+    let fd: std.os.Fd = s.fds.pop_linear() ?? return
+    ignore(try std.sys.Poll.deregister(mut s.poll, fd.borrow().raw_fd()))
+    std.sys.Net.close_quiet(move fd)
+    let peer: Peer = s.peers.swap_remove(i) ?? return
+    let _ = s.slots.remove(peer.id)
+    if i < last { s.slots.insert(s.peers[i].id, i) }
+    if peer.admitted {
+        s.admitted -= 1
+        let left: u64 = (s.per_ip.get(peer.ip) ?? 1) - 1
+        if left == 0 { let _ = s.per_ip.remove(peer.ip) } else { s.per_ip.insert(peer.ip.clone(), left) }
+    }
+}
+
+priv fn Server.stop_listening(mut s: Server) needs { std.sys.Net, std.sys.Poll } {
+    let fd: std.os.Fd = s.listener.pop_linear() ?? return
+    ignore(try std.sys.Poll.deregister(mut s.poll, fd.borrow().raw_fd()))
+    std.sys.Net.close_quiet(move fd)
+    s.accept_after = .None
+}
+
+/// Stops accepting, tells every client we are going away (1001) and gives them up to
+/// `max_wait_ns` to take what is queued and hang up.
+pub fn Server.shutdown(move s: Server, max_wait_ns: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, PeerLookup } {
+    s.stop_listening()
+    for i in 0..s.peers.len() {
+        if s.peers[i].conn.phase() == .Handshake { s.peers[i].conn.die() }
+        s.peers[i].conn.disconnect(1001, "")
+        s.mark(i)
+    }
+    let deadline: u64 = std.sys.Clock.now().saturating_add(max_wait_ns)
+    let events: Vec<Event> = []
+    // At least one turn, so that even with no time to wait the goodbyes are attempted.
+    loop {
+        events.clear()
+        try { s.turn(until(deadline, std.sys.Clock.now()), mut events)? } catch { std.sys.IoError { .. } => break }
+        if s.peers.len() == 0 || std.sys.Clock.now() >= deadline { break }
+    }
+    s.close()
+}
+
+/// Closes every socket at once.
+pub fn Server.close(move s: Server) needs { std.sys.Net, std.sys.Poll } {
+    s.stop_listening()
+    while s.peers.len() > 0 { s.remove(s.peers.len() - 1) }
+    let Server { cfg: _, poll, listener, port: _, fds, peers: _, slots: _, per_ip: _, admitted: _, next_id: _, dirty: _, accept_after: _, next_tick: _, ready: _, buf: _ } = move s
+    listener.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+    fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+    ignore(try std.sys.Poll.close(mut poll))
+}
