@@ -1,0 +1,240 @@
+namespace client
+
+/// A session on a real connection.
+linear struct Person { session: Session, link: Link, news: Vec<News> }
+
+fn person(move session: Session, url: core.RoomUrl) -> Person needs { std.sys.Poll } fails { std.sys.IoError } {
+    Person { session: move session, link: Link.new(url.clone())?, news: [] }
+}
+
+fn Person.leave(move p: Person) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let Person { session: _, link, news: _ } = move p
+    link.close()
+}
+
+fn Person.turn(mut p: Person, wait_ns: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { std.sys.IoError } {
+    p.session.tick(std.sys.Clock.now())
+    for d in p.session.take_work() {
+        match d {
+            .Connect => p.link.connect(),
+            .Send { text } => p.link.send(text),
+            .Disconnect => {
+                p.link.hang_up()
+                p.session.lost(std.sys.Clock.now())
+            },
+        }
+    }
+    let events: Vec<Event> = []
+    p.link.turn(wait_ns, mut events)?
+    for e in events {
+        match e {
+            .Open => p.session.connected(),
+            .Text { text } => p.session.heard(text, std.sys.Clock.now()),
+            .Lost => p.session.lost(std.sys.Clock.now()),
+        }
+    }
+    for n in p.session.take_news() { p.news.push(n.clone()) }
+}
+
+/// Runs both until `done`, or for 30 seconds.
+fn both(mut a: Person, mut b: Person, done: (Session, Session) -> bool) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { std.sys.IoError } {
+    let by = std.sys.Clock.now() + 30 * SECOND
+    while std.sys.Clock.now() < by {
+        if done(a.session, b.session) { return true }
+        a.turn(1_000_000)?
+        b.turn(1_000_000)?
+    }
+    false
+}
+
+fn here(port: u16, room: str) -> core.RoomUrl { core.RoomUrl { secure: false, host: "127.0.0.1", port: .Some(port), room: room.clone() } }
+
+/// Serves until `stop`.
+fn serve_on(path: str, port: u16, ports: std.sync.Channel<u16>, stop: std.sync.Atomic<bool>) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, socket.PeerLookup, crypto.Crypto } {
+    defer ports.close()
+    let ok: Option<()> = try {
+        provide { sql.sqlite.Open(path, .{}), store.Sqlite } {
+            let config = socket.Config {}
+            let trusted = config.max_trusted_message_bytes
+            let sockets = socket.Server.bind(std.sys.SocketAddr.localhost(port), config)?
+            defer sockets.close()
+            let _ = ports.try_send(sockets.port())
+            server.serve(mut sockets, trusted, stop)?
+        }
+    }
+    ok.is_some()
+}
+
+/// Ann makes a room, bob joins it, and both open the file ann adds. Returns the file.
+fn first_day(mut ann: Person, mut bob: Person, port: u16, text: str) -> Option<u64>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { std.sys.IoError } {
+    ann.move_to(here(port, ""))?
+    ann.session = Session.create("Team", "password", "ann")
+    let ok = both(mut ann, mut bob) { a, _ => a.status() == .Online }?
+    if !ok { return .None }
+    bob.move_to(here(port, ann.session.room().to_owned()))?
+    bob.session = Session.join(ann.session.room().to_owned(), "password", "bob")
+    let _ = ann.session.add_file("big.txt", text)
+    ok = both(mut ann, mut bob) { a, b => b.status() == .Online && a.files().len() == 1 && b.files().len() == 1 }?
+    if !ok { return .None }
+    let file = ann.session.files()[0].id
+    ann.session.open(file)
+    bob.session.open(file)
+    ok = both(mut ann, mut bob) { a, b => a.text(file).is_some() && b.text(file).is_some() }?
+    if ok { .Some(file) } else { .None }
+}
+
+/// Runs the server while `body` uses it, and returns whether both went well.
+fn while_serving(path: str, mut port: u16, body: u16 -> bool) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, socket.PeerLookup, crypto.Crypto } {
+    let ports = std.sync.Channel.new<u16>(1)
+    defer std.sync.Channel.release(move ports)
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let asked = port
+    let fine = false
+    let served = false
+    scope {
+        let running = fork { serve_on(path, asked, ports, stop) }
+        port = ports.recv() ?? 0
+        fine = body(port)
+        stop.store(true, .Release)
+        served = running.join_ok()
+    }
+    fine && served
+}
+
+fn through_a_restart(path: str) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, socket.PeerLookup, crypto.Crypto, http.HostLookup, tls.Tls }
+    fails { std.sys.IoError, core.InvalidEdit } {
+    let ann = person(Session.join("", "", ""), here(1, ""))?
+    defer ann.leave()
+    let bob = person(Session.join("", "", ""), here(1, ""))?
+    defer bob.leave()
+    let big = "line of text \"with\" quotes\n".repeat(180_000)
+    let port: u16 = 0
+    let opened: Option<u64> = .None
+    let ok = while_serving(path, mut port) { p =>
+        opened = first_day(mut ann, mut bob, p, big) ?? .None
+        opened.is_some()
+    }
+    let .Some(file) = opened else { return false }
+    // Both notice, and both type while there is no server.
+    ok = ok && both(mut ann, mut bob) { a, b => a.status() is .Offline { .. } && b.status() is .Offline { .. } }?
+    ok = ok && ann.session.edit(file, core.Edit.new(big.len(), [core.Splice { at: 0, delete: 0, insert: "ann" }])?)
+    ok = ok && bob.session.edit(file, core.Edit.new(big.len(), [core.Splice { at: big.len(), delete: 0, insert: "bob" }])?)
+    let expected = "ann"
+    expected.push(big)
+    expected.push("bob")
+    ok && while_serving(path, mut port) { _ =>
+        both(mut ann, mut bob) { a, b => a.is_saved() && b.is_saved() && (a.text(file) ?? "") == expected && (b.text(file) ?? "") == expected } ?? false
+    }
+}
+
+test "SYNC-1 SYNC-2 two people share a 5 MB file through a server restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, tls.Disabled, socket.PeerLookup, crypto.awslc.Sys, crypto.awslc.Live } {
+        let dir = std.r#test.TempDir.with_prefix("noteflow-client")?
+        defer dir.close_quiet()
+        assert through_a_restart(std.path.join(dir.path(), "nf.db"))?
+    }
+}
+
+fn Person.move_to(mut p: Person, url: core.RoomUrl) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { std.sys.IoError } {
+    std.mem.replace(mut p.link, Link.new(url.clone())?).close()
+}
+
+/// Turns the server and the link for `ms` of virtual time, 100 ms at a time.
+fn run_sim(mut l: Link, mut s: socket.Server, mut heard: Vec<Event>, mut seen: Vec<socket.Event>, ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sim.ClockCtrl, std.sim.NetCtrl, tls.Tls, socket.PeerLookup } fails { std.sys.IoError } {
+    for _ in 0..ms / 100 {
+        l.turn(0, mut heard)?
+        s.turn(0, mut seen)?
+        std.sim.Env.advance_ns(100_000_000)
+    }
+}
+
+test "SYNC-1 sim: a frozen connection is given up once, and a new one works" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.TlsRoots.Empty, http.LiteralLookup, tls.Disabled, socket.PeerLookup } {
+        std.sim.Env.seed(seed)
+        let server = socket.Server.bind(std.sys.SocketAddr.localhost(0), socket.Config {})?
+        defer server.close()
+        let link = Link.new(here(server.port(), "room"))?
+        defer link.close()
+        let heard: Vec<Event> = []
+        let seen: Vec<socket.Event> = []
+        link.turn(0, mut heard)?
+        assert heard.is_empty()
+        link.connect()
+        run_sim(mut link, mut server, mut heard, mut seen, 2_000)?
+        assert heard == [.Open]
+        // Quiet for minutes, but alive: the server's pings are enough.
+        run_sim(mut link, mut server, mut heard, mut seen, 200_000)?
+        assert heard == [.Open]
+        link.send("héllo")
+        run_sim(mut link, mut server, mut heard, mut seen, 1_000)?
+        let conn: u64 = 0
+        let got = false
+        for e in seen {
+            if e is .Opened { conn: c, path, .. } && path == "/r/room" { conn = c }
+            if e is .Text { text, .. } && text == "héllo" { got = true }
+        }
+        assert got
+        server.send(conn, "one")
+        server.send(conn, "two")
+        run_sim(mut link, mut server, mut heard, mut seen, 1_000)?
+        assert heard == [.Open, .Text { text: "one" }, .Text { text: "two" }]
+
+        heard.clear()
+        std.sim.Env.partition_both(std.sim.Endpoint.loopback(link.local_port()), std.sim.Endpoint.loopback(server.port()))
+        run_sim(mut link, mut server, mut heard, mut seen, 25_000)?
+        assert heard == []
+        run_sim(mut link, mut server, mut heard, mut seen, 20_000)?
+        assert heard == [.Lost]
+        heard.clear()
+        link.connect()
+        run_sim(mut link, mut server, mut heard, mut seen, 2_000)?
+        assert heard == [.Open]
+        link.hang_up()
+        run_sim(mut link, mut server, mut heard, mut seen, 60_000)?
+        assert heard == [.Open]
+    }
+}
+
+fn Link.local_port(l: Link) -> u16 needs { std.sys.Net } {
+    if l.wire is .Plain { fd } { std.sys.Net.local_port(fd) ?? 0 } else { 0 }
+}
+
+test "SYNC-1 a server that is not there is one loss, whatever its name leads to" {
+    provide { std.sys.Host, tls.Disabled, Names } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let open = std.sys.Net.local_port(listener)?
+        let closed = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(closed) ?? 1
+        std.sys.Net.close_quiet(move closed)
+        for host in ["nowhere.test", "two.test"] {
+            let link = Link.new(core.RoomUrl { secure: false, host: host.clone(), port: .Some(port), room: "r" })?
+            defer link.close()
+            let heard: Vec<Event> = []
+            link.connect()
+            for _ in 0..50 { link.turn(1_000_000, mut heard)? }
+            assert heard == [.Lost]
+        }
+        // The first address refuses, the second one answers.
+        let link = Link.new(core.RoomUrl { secure: false, host: "two.test", port: .Some(open), room: "r" })?
+        defer link.close()
+        let heard: Vec<Event> = []
+        link.connect()
+        for _ in 0..50 { link.turn(1_000_000, mut heard)? }
+        assert heard == [] && link.local_port() != 0
+    }
+}
+
+/// `two.test` has an address nobody listens on, and then this machine.
+layer Names: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if host == "two.test" { ["127.0.0.2", "127.0.0.1"] } else { fail http.FetchError.NoAddress { host: host.clone() } }
+    }
+}

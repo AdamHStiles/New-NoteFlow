@@ -1,0 +1,380 @@
+/// The connection to the server: `ws://` or `wss://`, on one thread that never blocks except to
+/// look up a name. Written over `std.sys.Net` and `Poll`, so it also runs under `std.sim`.
+namespace client
+
+@derive(Eq, Show)
+pub enum Event {
+    Open
+    Text { text: str }
+    /// It ended, or could not be made.
+    Lost
+}
+
+priv enum Wire {
+    Closed
+    Dialing { fd: std.os.Fd }
+    Securing { hs: tls.io.Handshake }
+    Plain { fd: std.os.Fd }
+    Secure { stream: tls.io.Stream }
+}
+
+pub linear struct Link {
+    priv url: core.RoomUrl
+    priv poll: std.sys.Poller
+    priv ready: Vec<std.sys.PollEvent>
+    priv wire: Wire
+    priv ws: http.WsClient
+    /// Still to be tried, last first.
+    priv addresses: Vec<std.sys.SocketAddr>
+    priv roots: Option<tls.TrustStore>
+    priv open: bool
+    priv watching_write: bool
+    /// When to give up unless something is heard.
+    priv give_up_at: u64
+}
+
+priv const SOCKET: u64 = 0
+priv const WAKER: u64 = 1
+priv const CONNECT_NS: u64 = 10_000_000_000
+/// The server pings every 10 seconds when it has nothing to say.
+priv const SILENCE_NS: u64 = 30_000_000_000
+priv const CHUNK: u64 = 65536
+/// The whole text of a file, escaped. At worst every byte becomes six.
+priv const MAX_MESSAGE: u64 = 40_000_000
+
+pub fn Link.new(move url: core.RoomUrl) -> Link needs { std.sys.Poll } fails { std.sys.IoError } {
+    Link {
+        url: move url, poll: std.sys.Poll.open()?, ready: [], wire: .Closed, ws: http.WsClient.closed(),
+        addresses: [], roots: .None, open: false, watching_write: false, give_up_at: 0,
+    }
+}
+
+/// Ends the wait in `turn` from another thread.
+pub fn Link.waker(mut l: Link) -> std.sys.Waker fails { std.sys.IoError } { l.poll.waker(std.sys.Token { raw: WAKER })? }
+
+pub fn Link.close(move l: Link) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    l.hang_up()
+    let Link { url: _, poll, ready: _, wire, ws: _, addresses: _, roots: _, open: _, watching_write: _, give_up_at: _ } = move l
+    close_wire(move wire)
+    let _ = (try std.sys.Poll.close(mut poll)).is_ok()
+}
+
+/// Starts connecting. `Event.Open` or `Event.Lost` follows from `turn`.
+pub fn Link.connect(mut l: Link)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    l.hang_up()
+    let port = l.url.port ?? (if l.url.secure { 443 } else { 80 })
+    let found: Option<Vec<std.sys.SocketAddr>> = try { std.sys.SocketAddr.from_dns(http.HostLookup.resolve(l.url.host)?, port)? }
+    l.addresses = found ?? []
+    l.addresses.reverse()
+    l.give_up_at = 1
+    l.next_address()
+}
+
+/// Queues a message. It goes out in `turn`, or never if the connection ends first.
+pub fn Link.send(mut l: Link, text: str) needs { std.sys.Random } {
+    if !l.open { return }
+    let sent: Option<()> = try { l.ws.send_text(text, mask()?)? }
+    // Too late to send this one: end the connection, and let the next one catch up.
+    if sent.is_none() { l.give_up_at = 1 }
+}
+
+/// Ends the connection without an event.
+pub fn Link.hang_up(mut l: Link) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    l.addresses = []
+    l.give_up_at = 0
+    l.drop_wire()
+}
+
+/// Sends and receives what it can, waiting up to `max_wait_ns` for something to happen.
+pub fn Link.turn(mut l: Link, max_wait_ns: u64, mut events: Vec<Event>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { std.sys.IoError } {
+    let wait = max_wait_ns
+    // Zero when no connection is wanted.
+    if l.give_up_at > 0 {
+        if !(l.wire is .Closed) && !l.write() { l.next_address() }
+        if l.report_loss(mut events) { return }
+        l.watch()?
+        let now = std.sys.Clock.now()
+        wait = std.num.min(wait, if l.give_up_at > now { l.give_up_at - now } else { 0 })
+    }
+    let _ = std.sys.Poll.wait(mut l.poll, mut l.ready, .Some(wait))?
+    let ready = false
+    for e in l.ready { if e.token.raw == SOCKET { ready = true } }
+    if l.give_up_at == 0 { return }
+    if ready { if !l.advance(mut events) { l.next_address() } }
+    else if std.sys.Clock.now() >= l.give_up_at { l.next_address() }
+    let _ = l.report_loss(mut events)
+}
+
+priv fn Link.report_loss(mut l: Link, mut events: Vec<Event>) -> bool {
+    if !(l.wire is .Closed) { return false }
+    l.give_up_at = 0
+    events.push(.Lost)
+    true
+}
+
+/// Takes the connection as far as it will go. `false` if it is broken or over.
+priv fn Link.advance(mut l: Link, mut events: Vec<Event>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    let wire = l.take_wire()
+    match move wire {
+        .Closed => false,
+        .Dialing { fd } => {
+            if (try std.sys.Net.connect_finish(fd)).is_err() {
+                l.put(.Dialing { fd })
+                return false
+            }
+            l.connected(move fd)
+        },
+        .Securing { hs } => l.shake(move hs),
+        other => {
+            l.put(move other)
+            l.read(mut events)
+        },
+    }
+}
+
+/// Tries the addresses that are left. Leaves the wire closed if none can be tried.
+priv fn Link.next_address(mut l: Link) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    l.drop_wire()
+    while l.wire is .Closed && !l.addresses.is_empty() {
+        l.give_up_at = std.sys.Clock.now() + CONNECT_NS
+        let address: Option<std.sys.SocketAddr> = try l.addresses.pop()
+        let .Some(a) = address else { return }
+        let started: Option<std.os.TcpConnectStart> = try std.sys.Net.connect_start(a)
+        match move started {
+            .Some(.InProgress { fd }) => if l.register(fd.borrow().raw_fd()) { l.put(.Dialing { fd }) } else { std.sys.Net.close_quiet(move fd) },
+            .Some(.Connected { fd }) => {
+                if !l.register(fd.borrow().raw_fd()) { std.sys.Net.close_quiet(move fd) }
+                else if !l.connected(move fd) { l.drop_wire() }
+            },
+            .None => {},
+        }
+    }
+}
+
+priv fn Link.register(mut l: Link, raw: i32) -> bool needs { std.sys.Poll } {
+    l.watching_write = true
+    (try std.sys.Poll.register(mut l.poll, raw, std.sys.Token { raw: SOCKET }, std.sys.Interest.of(.Readable).with(.Writable))).is_ok()
+}
+
+/// The socket is through. Next comes TLS, or straight away the WebSocket request.
+priv fn Link.connected(mut l: Link, move fd: std.os.Fd) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    if !l.url.secure {
+        l.put(.Plain { fd })
+        return l.greet()
+    }
+    if l.roots.is_none() { l.roots = try tls.TrustStore.system() }
+    let config: Option<tls.ClientConfig> = try {
+        let roots = l.roots.clone() ?? fail std.NotFound {}
+        tls.ClientConfig { server_name: tls.ServerName.parse(l.url.host)?, roots, alpn: ["http/1.1"] }
+    }
+    let random: Option<[u8; 32]> = try seed()
+    let .Some(c) = move config else {
+        l.put(.Plain { fd })
+        return false
+    }
+    let .Some(r) = random else {
+        l.put(.Plain { fd })
+        return false
+    }
+    let now = std.time.Timestamp { ns: std.time.wall_ns() }
+    // A failure here closes the socket, which also takes it out of the poller.
+    let hs: Option<tls.io.Handshake> = try tls.io.Handshake.client_manual(move c, move fd, r, now)
+    match move hs { .Some(h) => l.shake(move h), .None => false }
+}
+
+priv fn Link.shake(mut l: Link, move hs: tls.io.Handshake) -> bool needs { std.sys.Net, std.sys.Random, tls.Tls } {
+    let next: Option<tls.io.Drive> = try hs.advance()
+    match move next {
+        .Some(.Waiting { hs: h }) => {
+            l.put(.Securing { hs: h })
+            true
+        },
+        .Some(.Open { stream }) => {
+            l.put(.Secure { stream })
+            l.greet()
+        },
+        .None => false,
+    }
+}
+
+/// Asks the server to speak WebSocket.
+priv fn Link.greet(mut l: Link) -> bool needs { std.sys.Random } {
+    let port = match l.url.port { .Some(p) => ":$p", .None => "" }
+    let config = http.WsClientConfig { max_frame_bytes: MAX_MESSAGE, max_message_bytes: MAX_MESSAGE }
+    let ws: Option<http.WsClient> = try {
+        http.WsClient.connect("${l.url.host}$port", "/r/${l.url.room}", nonce()?, [], .None, config)?
+    }
+    match move ws {
+        .Some(w) => {
+            l.ws = w
+            true
+        },
+        .None => false,
+    }
+}
+
+/// `false` if the connection is broken.
+priv fn Link.write(mut l: Link) -> bool needs { std.sys.Net, std.sys.Random, tls.Tls } {
+    while l.ws.has_pending_reply() {
+        let m = mask() ?? return false
+        let _ = l.ws.encode_next_reply(m)
+    }
+    while l.ws.has_tx() {
+        // A piece at a time, as a slow connection takes little of a big file at once.
+        let n: u64 = std.num.min(l.ws.tx_view().len, CHUNK)
+        let wire = l.take_wire()
+        let flow: tls.io.Flow = match move wire {
+            .Plain { fd } => {
+                let piece = std.bytes.Bytes.new()
+                piece.push_bytes(l.ws.tx_view()[0..n])
+                let sent = try std.sys.Net.send_from(fd, piece, 0)
+                l.put(.Plain { fd })
+                match sent {
+                    .Ok(k) => .Moved { n: k },
+                    .Err(e) => if e.kind is .WouldBlock { .Blocked } else { .Ended },
+                }
+            },
+            .Secure { stream } => {
+                let (after, f) = stream.write(l.ws.tx_view()[0..n])
+                l.put(.Secure { stream: after })
+                f
+            },
+            other => {
+                l.put(move other)
+                .Blocked
+            },
+        }
+        match flow {
+            .Moved { n: k } => l.ws.consume_tx(k),
+            .Blocked => break,
+            _ => return false,
+        }
+    }
+    let wire = l.take_wire()
+    match move wire {
+        .Secure { stream } => {
+            let flushed = stream.flush()
+            l.put(.Secure { stream })
+            !(flushed is .Failed { .. })
+        },
+        other => {
+            l.put(move other)
+            true
+        },
+    }
+}
+
+/// Takes in all that has arrived: TLS may hold some that the poller knows nothing of.
+priv fn Link.read(mut l: Link, mut events: Vec<Event>) -> bool needs { std.sys.Net, std.sys.Clock, tls.Tls } {
+    loop {
+        let plain = std.bytes.Bytes.new()
+        let wire = l.take_wire()
+        let flow: tls.io.Flow = match move wire {
+            .Plain { fd } => {
+                let got = try std.sys.Net.recv_upto(fd, mut plain, CHUNK)
+                l.put(.Plain { fd })
+                match got {
+                    .Ok(n) => if n == 0 { .Ended } else { .Moved { n } },
+                    .Err(e) => if e.kind is .WouldBlock { .Blocked } else { .Ended },
+                }
+            },
+            .Secure { stream } => {
+                let (after, f) = stream.read(mut plain)
+                l.put(.Secure { stream: after })
+                f
+            },
+            other => {
+                l.put(move other)
+                .Blocked
+            },
+        }
+        match flow {
+            .Moved { .. } => {},
+            .Blocked => return true,
+            _ => return false,
+        }
+        l.give_up_at = if l.open { std.sys.Clock.now() + SILENCE_NS } else { l.give_up_at }
+        let got: Vec<http.WsEvent> = []
+        let ok = (try l.ws.receive(plain.view_of(), mut got)).is_ok()
+        for e in got {
+            match e {
+                .Opened { .. } => {
+                    l.open = true
+                    l.addresses = []
+                    l.give_up_at = std.sys.Clock.now() + SILENCE_NS
+                    events.push(.Open)
+                },
+                .Message(.Text(t)) => events.push(.Text { text: t.clone() }),
+                .Closed(_) => ok = false,
+                _ => {},
+            }
+        }
+        if !ok { return false }
+    }
+}
+
+/// Asks the poller for what the connection is waiting for.
+priv fn Link.watch(mut l: Link) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let (raw, want): (i32, bool) = match l.wire {
+        .Closed => return,
+        .Dialing { .. } => return,
+        .Securing { hs } => (hs.borrow_fd().raw_fd(), hs.wants_write()),
+        .Plain { fd } => (fd.borrow().raw_fd(), l.ws.has_tx()),
+        .Secure { stream } => (stream.borrow_fd().raw_fd(), l.ws.has_tx() || stream.wants_write()),
+    }
+    if want == l.watching_write { return }
+    let interest = std.sys.Interest.of(.Readable)
+    std.sys.Poll.modify(mut l.poll, raw, std.sys.Token { raw: SOCKET }, if want { interest.with(.Writable) } else { interest })?
+    l.watching_write = want
+}
+
+priv fn Link.drop_wire(mut l: Link) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    l.open = false
+    l.ws = http.WsClient.closed()
+    let raw: i32 = match l.wire {
+        .Closed => return,
+        .Dialing { fd } | .Plain { fd } => fd.borrow().raw_fd(),
+        .Securing { hs } => hs.borrow_fd().raw_fd(),
+        .Secure { stream } => stream.borrow_fd().raw_fd(),
+    }
+    let _ = (try std.sys.Poll.deregister(mut l.poll, raw)).is_ok()
+    l.put(.Closed)
+}
+
+priv fn Link.take_wire(mut l: Link) -> Wire { std.mem.replace(mut l.wire, .Closed) }
+
+/// Closes the connection that was held, if any.
+priv fn Link.put(mut l: Link, move wire: Wire) needs { std.sys.Net, tls.Tls } { close_wire(std.mem.replace(mut l.wire, move wire)) }
+
+priv fn close_wire(move wire: Wire) needs { std.sys.Net, tls.Tls } {
+    match move wire {
+        .Closed => {},
+        .Dialing { fd } => std.sys.Net.close_quiet(move fd),
+        .Plain { fd } => std.sys.Net.close_quiet(move fd),
+        .Securing { hs } => hs.close(),
+        .Secure { stream } => stream.close(),
+    }
+}
+
+priv fn mask() -> [u8; 4] needs { std.sys.Random } fails { std.os.Errno } {
+    let b = std.sys.Random.bytes(4)?
+    [b[0], b[1], b[2], b[3]]
+}
+
+priv fn nonce() -> [u8; 16] needs { std.sys.Random } fails { std.os.Errno } {
+    let out: [u8; 16] = [0u8; 16]
+    let b = std.sys.Random.bytes(16)?
+    for i in 0u64..16 { out[i] = b[i] }
+    out
+}
+
+priv fn seed() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let out: [u8; 32] = [0u8; 32]
+    let b = std.sys.Random.bytes(32)?
+    for i in 0u64..32 { out[i] = b[i] }
+    out
+}
