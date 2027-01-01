@@ -117,7 +117,7 @@ Choices made here: uploading a file name that already exists in the room is refu
 
 **4. Client.** In two steps:
 - **4a. Editor package.** Visible rows only, colours, line numbers, cursor, selection, scrolling, clipboard. Before building it, try what phase 0 did not: clipboard access, drag selection, and waking the window when network data arrives (`Window.watch_fd` looks right). *Done when* it has its own tests, README and a small example app that runs without NoteFlow.
-  The interface is in `src/editor/editor.blood`. Built at the same time: text and commands (`editor.blood`), colours (`highlight.blood`), and drawing, mouse, clipboard and the example app (`view.blood`, `example/`). Undo lives in `core`, so the editor only reports that the user asked for it.
+  The interface is in `src/editor/editor.blood`. Built at the same time: text and commands (`editor.blood`), colours (`highlight.blood`), and drawing, mouse, clipboard and the example app (`view.blood`, `example/`). Undo lives in `core` (`src/core/history.blood`, done; EDIT-6 passes there), so the editor only reports that the user asked for it.
 - **4b. The app.** Screens to create and join a room, files, editor, chat, status. *Done when* the remaining requirements pass headlessly and two real windows can edit one file.
 
 **5. Finish.** Load test, large files, packaging and deployment. Deployment means a reverse proxy for `wss://` with the server run as `--behind-proxy`, which has only been tested without a real proxy.

@@ -1,0 +1,137 @@
+/// Undo and redo of one person's own edits, while other people edit the same text. No I/O.
+///
+/// An undo is an ordinary edit: show it, and send it like anything else that was typed.
+namespace core
+
+/// Undoes, or redoes, one thing the person did.
+@derive(Eq)
+priv struct Step {
+    edit: Edit
+    /// What others did between this step and the one above it, or since, if it is the newest.
+    /// Worked in only when needed, so that an incoming edit costs the same however long the
+    /// history is.
+    since: Option<Edit>
+    /// Typed or erased character by character, so the next character may join it.
+    typing: bool
+}
+
+/// Keep one for each open copy of a file.
+@derive(Eq)
+pub struct History {
+    priv undo: Vec<Step>
+    priv redo: Vec<Step>
+}
+
+priv const MAX_STEPS: u64 = 1000
+/// Of text held to put back. The newest step is kept whatever its size.
+priv const MAX_BYTES: u64 = 20_000_000
+
+pub fn History.new() -> History { History { undo: [], redo: [] } }
+
+pub fn History.can_undo(h: History) -> bool { !h.undo.is_empty() }
+pub fn History.can_redo(h: History) -> bool { !h.redo.is_empty() }
+
+/// Call when this person changes the text, but not for an undo or redo. `text` is the text
+/// before the edit.
+pub fn History.did(mut h: History, edit: Edit, text: str) fails { InvalidEdit } {
+    if edit.is_unchanged() { return }
+    let step = Step { edit: edit.invert(text)?, since: .None, typing: is_typing(edit, text) }
+    h.redo.clear()
+    surface(mut h.undo)?
+    if starts_word(edit, text) || !join(mut h.undo, step)? { h.undo.push(move step) }
+    h.trim()
+}
+
+/// Call with what was shown when someone else changed the text.
+pub fn History.others_did(mut h: History, edit: Edit) fails { InvalidEdit } {
+    if edit.is_unchanged() { return }
+    add_since(mut h.undo, edit)?
+    add_since(mut h.redo, edit)?
+}
+
+/// The edit that takes back this person's latest step, leaving other people's work alone.
+/// `.None` when there is nothing left to undo. `text` is the text now.
+pub fn History.undo(mut h: History, text: str) -> Option<Edit> fails { InvalidEdit } {
+    step_back(mut h.undo, mut h.redo, text)?
+}
+
+/// The edit that does again what was last undone.
+pub fn History.redo(mut h: History, text: str) -> Option<Edit> fails { InvalidEdit } {
+    step_back(mut h.redo, mut h.undo, text)?
+}
+
+/// Takes the newest step off `from`, and puts its opposite on `to`.
+priv fn step_back(mut from: Vec<Step>, mut to: Vec<Step>, text: str) -> Option<Edit> fails { InvalidEdit } {
+    loop {
+        surface(mut from)?
+        let step: Option<Step> = try from.pop()
+        let .Some(s) = step else { return .None }
+        // Others may have deleted everything it would change. Then the one before it is next.
+        if s.edit.is_unchanged() { continue }
+        to.push(Step { edit: s.edit.invert(text)?, since: .None, typing: false })
+        return .Some(s.edit.clone())
+    }
+}
+
+/// Makes the newest step apply to the text as it is now, by moving it past what others did
+/// since, and that past it, down to the step below.
+priv fn surface(mut steps: Vec<Step>) fails { InvalidEdit } {
+    let n = steps.len()
+    if n == 0 { return }
+    let .Some(since) = steps[n - 1].since.clone() else { return }
+    let edit = steps[n - 1].edit.transform(since, .Theirs)?
+    let below = since.transform(steps[n - 1].edit, .Mine)?
+    steps[n - 1].edit = edit
+    steps[n - 1].since = .None
+    if n > 1 {
+        let last = n - 2
+        steps[last].since = .Some(if steps[last].since is .Some(s) { s.compose(below)? } else { below })
+    }
+}
+
+priv fn add_since(mut steps: Vec<Step>, edit: Edit) fails { InvalidEdit } {
+    if steps.is_empty() { return }
+    let last = steps.len() - 1
+    steps[last].since = .Some(if steps[last].since is .Some(s) { s.compose(edit)? } else { edit.clone() })
+}
+
+/// Undo goes word by word, so a new word is a new step.
+priv fn starts_word(edit: Edit, text: str) -> bool {
+    let s = edit.splices()[0]
+    s.at > 0 && !s.insert.is_empty() && is_blank(text.byte(s.at - 1)) && !is_blank(s.insert.byte(0))
+}
+
+priv fn is_blank(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' }
+
+/// One character typed or erased.
+priv fn is_typing(edit: Edit, text: str) -> bool {
+    if edit.splices().len != 1 { return false }
+    let s = edit.splices()[0]
+    if s.delete > 0 { return s.insert.is_empty() && std.text.next_grapheme(text, s.at) == s.at + s.delete }
+    std.text.next_grapheme(s.insert, 0) == s.insert.len()
+}
+
+/// Adds typing to the newest step if it carries on where that one stopped.
+priv fn join(mut steps: Vec<Step>, next: Step) -> bool fails { InvalidEdit } {
+    if steps.is_empty() || !next.typing { return false }
+    let last = steps.len() - 1
+    if !steps[last].typing || steps[last].edit.splices().len != 1 { return false }
+    let a = steps[last].edit.splices()[0].clone()
+    let b = next.edit.splices()[0].clone()
+    let typed = b.insert.is_empty() && a.insert.is_empty() && b.at == a.at + a.delete
+    let erased = b.delete == 0 && a.delete == 0 && (b.at + b.insert.len() == a.at || b.at == a.at)
+    if !typed && !erased { return false }
+    steps[last].edit = next.edit.compose(steps[last].edit)?
+    true
+}
+
+priv fn History.trim(mut h: History) {
+    let bytes: u64 = 0
+    let keep: u64 = 0
+    while keep < h.undo.len() && keep < MAX_STEPS {
+        for s in h.undo[h.undo.len() - 1 - keep].edit.splices() { bytes += s.insert.len() }
+        if keep > 0 && bytes > MAX_BYTES { break }
+        keep += 1
+    }
+    if keep < h.undo.len() { h.undo = h.undo.slice(h.undo.len() - keep, h.undo.len()) }
+}

@@ -1,0 +1,199 @@
+namespace core
+
+/// One person's view: the text, and their history.
+struct Writer { text: str, history: History }
+
+fn writer(text: str) -> Writer { Writer { text: text.clone(), history: History.new() } }
+
+fn Writer.does(mut w: Writer, edit: Edit) fails { InvalidEdit } {
+    w.history.did(edit, w.text)?
+    w.text = edit.apply(w.text)?
+}
+
+fn Writer.hears(mut w: Writer, edit: Edit) fails { InvalidEdit } {
+    w.history.others_did(edit)?
+    w.text = edit.apply(w.text)?
+}
+
+fn Writer.undoes(mut w: Writer) -> bool fails { InvalidEdit } {
+    let .Some(e) = w.history.undo(w.text)? else { return false }
+    w.text = e.apply(w.text)?
+    true
+}
+
+fn Writer.redoes(mut w: Writer) -> bool fails { InvalidEdit } {
+    let .Some(e) = w.history.redo(w.text)? else { return false }
+    w.text = e.apply(w.text)?
+    true
+}
+
+fn replace(text: str, at: u64, delete: u64, insert: str) -> Edit fails { InvalidEdit } {
+    Edit.new(text.len(), [Splice { at, delete, insert: insert.clone() }])?
+}
+
+/// Types `text` at `at`, a character at a time.
+fn Writer.types(mut w: Writer, at: u64, text: str) fails { InvalidEdit } {
+    let done: u64 = 0
+    while done < text.len() {
+        let next = std.text.next_grapheme(text, done)
+        let c = text[done..next].clone()
+        w.does(replace(w.text, at + done, 0, c)?)?
+        done = next
+    }
+}
+
+test "EDIT-6 undo goes word by word, and redo brings it back" {
+    let w = writer("()")
+    w.types(1, "one two")?
+    assert w.undoes()? && w.text == "(one )"
+    assert w.undoes()? && w.text == "()"
+    assert !w.undoes()? && w.text == "()"
+    assert w.redoes()? && w.redoes()? && !w.redoes()? && w.text == "(one two)"
+    // Erasing with Backspace, then with Delete.
+    for i in 0..3 { w.does(replace(w.text, 7 - i, 1, "")?)? }
+    for _ in 0..2 { w.does(replace(w.text, 0, 1, "")?)? }
+    assert w.text == "ne )"
+    assert w.undoes()? && w.text == "(one )"
+    assert w.undoes()? && w.text == "(one two)"
+    // A paste stands alone, and doing something new forgets what was undone.
+    w.does(replace(w.text, 0, 0, "pasted")?)?
+    w.types(6, "x")?
+    assert !w.history.can_redo()
+    w.does(replace(w.text, 7, 0, "yz")?)?
+    assert w.undoes()? && w.text == "pastedx(one two)"
+    assert w.undoes()? && w.text == "pasted(one two)"
+    assert w.undoes()? && w.text == "(one two)"
+}
+
+test "EDIT-6 undo leaves other people's work alone" {
+    let w = writer("base")
+    w.types(4, "mine")?
+    // Inside my word, before it, and after it.
+    w.hears(Edit.new(8, [Splice { at: 0, delete: 0, insert: "A" }, Splice { at: 6, delete: 0, insert: "B" }, Splice { at: 8, delete: 0, insert: "C" }])?)?
+    assert w.text == "AbasemiBneC"
+    assert w.undoes()? && w.text == "AbaseBC"
+    assert w.redoes()? && w.text == "AbasemiBneC"
+    // Typing goes on as one step, whoever else is typing elsewhere.
+    let w = writer("")
+    for c in ["w", "o", "r", "d"] {
+        w.does(replace(w.text, w.text.len(), 0, c)?)?
+        w.hears(replace(w.text, 0, 0, "-")?)?
+    }
+    assert w.text == "----word" && w.undoes()? && w.text == "----" && !w.history.can_undo()
+    // Someone deleted what I typed last, so undo moves on to the step before.
+    let w = writer("ab")
+    w.does(replace(w.text, 0, 1, "")?)?
+    w.does(replace(w.text, 1, 0, "pasted")?)?
+    w.hears(replace(w.text, 1, 6, "")?)?
+    assert w.undoes()? && w.text == "ab" && !w.undoes()?
+}
+
+test "the history is limited" {
+    let w = writer("")
+    for _ in 0..MAX_STEPS + 5 { w.does(replace(w.text, 0, 0, "ab")?)? }
+    let steps: u64 = 0
+    while w.undoes()? { steps += 1 }
+    assert steps == MAX_STEPS && w.text == "ab".repeat(5)
+    let w = writer("a".repeat(30_000_000))
+    for _ in 0..3 { w.does(replace(w.text, 0, 9_000_000, "")?)? }
+    assert w.undoes()? && w.undoes()? && !w.undoes()?
+    // One step too big to keep still can be undone once.
+    let w = writer("a".repeat(30_000_000))
+    w.does(replace(w.text, 0, 30_000_000, "")?)?
+    assert w.undoes()? && w.text.len() == 30_000_000
+}
+
+test "an inverted edit takes the text back" {
+    verify.property(seed: 41, trials: 2000) { mut t => inverts(mut t) ?? false }
+}
+
+priv fn inverts(mut t: std.Tape) -> bool fails { InvalidEdit } {
+    let text = draw_text(mut t, 10)
+    let edit = draw_edit(mut t, text)?
+    let back = edit.invert(text)?
+    Edit.new(back.before, back.splices)? == back && back.apply(edit.apply(text)?)? == text
+}
+
+// Every character ever in the text is different, so we can tell whose each one is: the original
+// text uses code points from 0x4E00, mine from 0x5E00 and other people's from 0x6E00.
+
+struct Tally { mine: u32, others: u32, deleted_by_others: Set<u32> }
+
+fn fresh(mut next: u32, mut t: std.Tape) -> str {
+    let out = ""
+    for _ in 0..t.pick(3) {
+        out.push(std.text.from_utf8_slice([0xE0 | (next >> 12).to_u8(), 0x80 | ((next >> 6) & 63).to_u8(), 0x80 | (next & 63).to_u8()]) ?? "?")
+        next += 1
+    }
+    out
+}
+
+fn code(text: str, at: u64) -> u32 {
+    ((text.byte(at) & 15).to_u32() << 12) | ((text.byte(at + 1) & 63).to_u32() << 6) | (text.byte(at + 2) & 63).to_u32()
+}
+
+fn random_change(mut t: std.Tape, text: str, mut next: u32) -> Edit fails { InvalidEdit } {
+    let splices: Vec<Splice> = []
+    let at: u64 = 0
+    for _ in 0..1 + t.pick(2) {
+        let from = at + 3 * t.pick((text.len() - at) / 3 + 1)
+        let to = from + 3 * t.pick(std.num.min((text.len() - from) / 3, 3) + 1)
+        splices.push(Splice { at: from, delete: to - from, insert: fresh(mut next, mut t) })
+        at = to
+    }
+    Edit.new(text.len(), splices)?
+}
+
+priv fn only_mine_undone(mut t: std.Tape, mut seen: verify.ReachTracker) -> bool fails { InvalidEdit } {
+    let first: u32 = 0x4E00
+    let original = ""
+    for _ in 0..4 { original.push(fresh(mut first, mut t)) }
+    let w = writer(original)
+    let n = Tally { mine: 0x5E00, others: 0x6E00, deleted_by_others: Set.new() }
+    for _ in 0..t.pick(25) {
+        match t.pick(6) {
+            0 | 1 => w.does(random_change(mut t, w.text, mut n.mine)?)?,
+            2 | 3 => {
+                let e = random_change(mut t, w.text, mut n.others)?
+                for s in e.splices() {
+                    for i in 0..s.delete / 3 { let _ = n.deleted_by_others.insert(code(w.text, s.at + 3 * i)) }
+                }
+                let _ = seen.sometimes("others edited between my steps", w.history.can_undo())
+                w.hears(e)?
+            },
+            4 => { let _ = w.undoes()? },
+            _ => { let _ = seen.sometimes("redid after others edited", w.redoes()?) },
+        }
+    }
+    // Undoing everything and redoing it changes nothing.
+    let before = w.text.clone()
+    let undone: u64 = 0
+    while w.undoes()? { undone += 1 }
+    let bare = w.text.clone()
+    for _ in 0..undone { if !w.redoes()? { return false } }
+    if w.text != before { return false }
+    while w.undoes()? {}
+    if w.text != bare { return false }
+
+    // What is left is the original and other people's text, less what other people deleted.
+    let left: Set<u32> = Set.new()
+    let last: u32 = 0
+    for i in 0..bare.len() / 3 {
+        let c = code(bare, 3 * i)
+        if (c >= 0x5E00 && c < 0x6E00) || n.deleted_by_others.contains(c) || !left.insert(c) { return false }
+        if c < 0x5E00 {
+            if c <= last { return false }
+            last = c
+        }
+    }
+    for c in 0x4E00..first { if !left.contains(c) && !n.deleted_by_others.contains(c) { return false } }
+    for c in 0x6E00..n.others { if !left.contains(c) && !n.deleted_by_others.contains(c) { return false } }
+    true
+}
+
+test "EDIT-6 after undoing everything only my own work is gone" {
+    let seen = verify.ReachTracker.new()
+    for name in ["others edited between my steps", "redid after others edited"] { seen.expect(.Sometimes, name) }
+    verify.property(seed: 42, trials: 4000) { mut t => only_mine_undone(mut t, mut seen) ?? false }
+    seen.assert_all()
+}

@@ -124,6 +124,24 @@ pub fn Edit.apply(e: Edit, text: str) -> str fails { InvalidEdit } {
     out.to_str() catch { std.Malformed { .. } => fail .SplitsCharacter }
 }
 
+/// The edit that takes this one back. `text` is the text before this edit.
+pub fn Edit.invert(e: Edit, text: str) -> Edit fails { InvalidEdit } {
+    if e.before != text.len() { fail .WrongLength }
+    let out = Edit.unchanged(e.len_after())
+    // How far this edit has moved the text so far.
+    let added: u64 = 0
+    let removed: u64 = 0
+    for s in e.splices {
+        let end = s.at + s.delete
+        if !text.is_char_boundary(s.at) || !text.is_char_boundary(end) { fail .SplitsCharacter }
+        let at = s.at + added - removed
+        out.splices.push(Splice { at, delete: s.insert.len(), insert: text[s.at..end].clone() })
+        added += s.insert.len()
+        removed += s.delete
+    }
+    out
+}
+
 /// One edit with the effect of `first` and then `second`.
 pub fn Edit.compose(first: Edit, second: Edit) -> Edit fails { InvalidEdit } {
     if second.before != first.len_after() { fail .WrongLength }
