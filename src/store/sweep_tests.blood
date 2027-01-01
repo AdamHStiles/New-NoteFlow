@@ -262,3 +262,33 @@ test "STORE-2 the sweep catches FULL being lost with a replaced writer" {
         assert_loses(sweep()?)
     }
 }
+
+/// Opening a new database, which runs the migrations.
+layer FirstOpen: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn setup() fails { std.sys.IoError } {}
+
+    fn run() fails { std.sys.IoError } {
+        let ran: Option<()> = try open_and_write()
+        if ran.is_none() { fail io_fail() }
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        let opened: Option<()> = try open_and_write()
+        opened.is_some()
+    }
+}
+
+fn open_and_write() needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error } {
+    provide { std.mem.Arena, sql.sqlite.Open(SWEPT, .{}), Sqlite } {
+        if Store.room("r")?.is_none() { Store.create_room(a_room("r"))? }
+    }
+}
+
+test "STORE-1 a crash while the database is first created leaves one that opens" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sim.SimDisk, std.sys.SimFs, FirstOpen } {
+        let s = std.sim.sim_fs_cut_sweep()?
+        let (at, before) = s.first_bad()
+        dbg("edges=${s.edges()} checks=${s.checks()} first_bad=($at, $before)")
+        assert s.baseline() && s.passed() && s.edges() > 0
+    }
+}
