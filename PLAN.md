@@ -97,7 +97,7 @@ Each phase ends with `blood test`, `blood check` and `blood lint` passing.
 - [WebSocket server](docs/phase0/websocket.md): works on real and simulated networks with a small connection layer of our own.
 - [SQLite](docs/phase0/sqlite.md): works, and the crash sweep catches planted bugs.
 
-**1. Merging.** `core` edit type: apply, combine, transform. *Done when* EDIT-3 and EDIT-4 pass and planted bugs are caught.
+**1. Merging. Done.** `src/core/edit.blood`: apply, compose, transform. EDIT-3 passes, and so does EDIT-4's checking of edits; the server must still use it (phase 3).
 
 **2. Sync.** Client and server sync logic, the model and conformance. *Done when* EDIT-1, EDIT-2 and SYNC-2 pass in `core`.
 
@@ -114,10 +114,10 @@ Each phase ends with `blood test`, `blood check` and `blood lint` passing.
 - **Access:** one password per room, plus a display name. No accounts.
 - **Platform:** Linux first, developed on WSL. Windows later.
 - **Annotations:** not in the first version.
+- **File limit (FILE-1):** UTF-8 text files up to 5 MB.
 
 Still open, with the default we'll use unless you change it:
 
 - **Other people's cursors:** add after phase 4.
 - **Highlighting:** Blood's `syntax` package does not list HTML, CSS, XML, Markdown, Ruby, Lua or Java, which the old app handled. Plain text for those at first.
-- **File limit (FILE-1):** UTF-8 text files up to 5 MB. The old app allowed any file up to about 50 MB per message.
 - **Typing with an input method** (Japanese, Chinese and so on): after the first version. Pasting such text still has to work.

@@ -1,0 +1,233 @@
+namespace core
+
+// The reference rule for merging, written to be obviously right rather than fast. It knows
+// nothing about transform: walk the original text once, and at every gap write what each side
+// inserted there, then keep the next byte unless either side deleted it.
+
+priv fn inserted_at(e: Edit, gap: u64) -> str {
+    for s in e.splices() { if s.at == gap { return s.insert.clone() } }
+    ""
+}
+
+priv fn deletes(e: Edit, byte: u64) -> bool {
+    for s in e.splices() { if byte >= s.at && byte < s.at + s.delete { return true } }
+    false
+}
+
+priv fn reference_merge(text: str, first: Edit, second: Edit) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..=text.len() {
+        out.push_str(inserted_at(first, i))
+        out.push_str(inserted_at(second, i))
+        if i < text.len() && !deletes(first, i) && !deletes(second, i) { out.push_byte(text.byte(i)) }
+    }
+    out.to_str() ?? "<invalid UTF-8>"
+}
+
+/// Both orders of applying two simultaneous edits give exactly the reference merge.
+priv fn merges(text: str, a: Edit, b: Edit, transform: (Edit, Edit, Tie) -> Option<Edit>) -> bool fails { InvalidEdit } {
+    let want = reference_merge(text, a, b)
+    let .Some(b_next) = transform(b, a, .Theirs) else { return false }
+    let .Some(a_next) = transform(a, b, .Mine) else { return false }
+    b_next.apply(a.apply(text)?)? == want && a_next.apply(b.apply(text)?)? == want
+}
+
+priv fn real(mine: Edit, theirs: Edit, tie: Tie) -> Option<Edit> { try mine.transform(theirs, tie) }
+
+// Every edit on a short text: each gap may gain `insert`, each byte may go.
+
+priv fn every_edit(len: u64, insert: str) -> Vec<Edit> fails { InvalidEdit } {
+    let all: Vec<Edit> = []
+    let gaps: u64 = len + 1
+    for choice in 0..(1u64 << (gaps + len)) {
+        let splices: Vec<Splice> = []
+        for i in 0..gaps {
+            let add = (choice >> i) & 1 == 1
+            let cut = i < len && (choice >> (gaps + i)) & 1 == 1
+            if add || cut {
+                splices.push(Splice { at: i, delete: if cut { 1 } else { 0 }, insert: if add { insert.clone() } else { "" } })
+            }
+        }
+        all.push(Edit.new(len, splices)?)
+    }
+    all
+}
+
+// Random edits on text that mixes 1 to 4 byte characters.
+
+priv fn draw_text(mut t: std.Tape, max: u64) -> str {
+    let out = ""
+    for _ in 0..t.pick(max + 1) { out.push(["a", "b", "\n", "é", "日", "👍"][t.pick(6)]) }
+    out
+}
+
+priv fn draw_boundary(mut t: std.Tape, text: str, from: u64) -> u64 {
+    text.floor_char_boundary(t.uint_span(from, text.len()))
+}
+
+priv fn draw_edit(mut t: std.Tape, text: str) -> Edit fails { InvalidEdit } {
+    let splices: Vec<Splice> = []
+    let at: u64 = 0
+    for _ in 0..t.pick(5) {
+        // Rounding down can only land on or after `at`, which is itself a boundary.
+        let start = draw_boundary(mut t, text, at)
+        let end = draw_boundary(mut t, text, start)
+        splices.push(Splice { at: start, delete: end - start, insert: draw_text(mut t, 3) })
+        at = end
+    }
+    Edit.new(text.len(), splices)?
+}
+
+priv fn random_merge(mut t: std.Tape, transform: (Edit, Edit, Tie) -> Option<Edit>) -> bool fails { InvalidEdit } {
+    let text = draw_text(mut t, 12)
+    let a = draw_edit(mut t, text)?
+    let b = draw_edit(mut t, text)?
+    merges(text, a, b, transform)?
+}
+
+priv fn random_compose(mut t: std.Tape) -> bool fails { InvalidEdit } {
+    let text = draw_text(mut t, 10)
+    let a = draw_edit(mut t, text)?
+    let after_a = a.apply(text)?
+    let b = draw_edit(mut t, after_a)?
+    let after_b = b.apply(after_a)?
+    let c = draw_edit(mut t, after_b)?
+    let want = c.apply(after_b)?
+    let left = a.compose(b)?.compose(c)?
+    let right = a.compose(b.compose(c)?)?
+    left.apply(text)? == want && right.apply(text)? == want && left.len_after() == want.len()
+}
+
+test "EDIT-3 every pair of edits on a 3-byte text merges to the reference" {
+    let text = "abc"
+    let mine = every_edit(3, "X")?
+    let theirs = every_edit(3, "Y")?
+    let pairs: u64 = 0
+    for a in mine {
+        for b in theirs {
+            assert merges(text, a, b, real)?
+            pairs += 1
+        }
+    }
+    assert pairs == 16_384
+}
+
+test "EDIT-3 random edits on Unicode text merge to the reference" {
+    verify.property(seed: 3, trials: 3000) { mut t =>
+        random_merge(mut t, real) ?? false
+    }
+}
+
+test "EDIT-3 text typed inside a range someone else deletes survives" {
+    let delete_all = Edit.new(5, [Splice { at: 0, delete: 5, insert: "" }])?
+    let typed = Edit.new(5, [Splice { at: 2, delete: 0, insert: "new" }])?
+    assert typed.transform(delete_all, .Mine)?.apply("")? == "new"
+    assert delete_all.transform(typed, .Theirs)?.apply("henewllo")? == "new"
+}
+
+test "every edit followed by every edit composes to one edit with the same effect" {
+    let text = "ab"
+    for first in every_edit(2, "XY")? {
+        let middle = first.apply(text)?
+        // Long middles would make millions of pairs and no new kinds of overlap.
+        if middle.len() <= 5 {
+            for second in every_edit(middle.len(), "z")? {
+                let both = first.compose(second)?
+                assert both.apply(text)? == second.apply(middle)?
+                assert both == Edit.new(2, both.splices().to_vec())?
+            }
+        }
+    }
+}
+
+test "random edits on Unicode text compose, and composing is associative" {
+    verify.property(seed: 5, trials: 3000) { mut t =>
+        random_compose(mut t) ?? false
+    }
+}
+
+priv fn cut(at: u64, delete: u64) -> Vec<Splice> { [Splice { at, delete, insert: "" }] }
+
+priv fn refusal(before: u64, splices: Vec<Splice>, text: str) -> Option<InvalidEdit> {
+    try {
+        let _ = Edit.new(before, splices)?.apply(text)?
+        Option<InvalidEdit>.None
+    } catch { e => .Some(e) }
+}
+
+test "EDIT-4 invalid edits are refused, whatever the numbers" {
+    let max = std.u64.MAX
+    assert refusal(3, cut(4, 0), "abc") == .Some(.OutOfRange)
+    assert refusal(3, cut(2, 2), "abc") == .Some(.OutOfRange)
+    assert refusal(3, cut(max, max), "abc") == .Some(.OutOfRange)
+    assert refusal(3, cut(1, max), "abc") == .Some(.OutOfRange)
+    assert refusal(max, cut(max, 0), "abc") == .Some(.WrongLength)
+    assert refusal(3, [Splice { at: 2, delete: 1, insert: "" }, Splice { at: 1, delete: 0, insert: "x" }], "abc") == .Some(.OutOfOrder)
+    assert refusal(3, [Splice { at: 0, delete: 2, insert: "" }, Splice { at: 1, delete: 1, insert: "" }], "abc") == .Some(.OutOfOrder)
+}
+
+test "EDIT-4 an edit is accepted exactly when it splits no character" {
+    let text = "aé日👍"
+    for at in 0..=text.len() {
+        for end in at..=text.len() {
+            let fits = text.is_char_boundary(at) && text.is_char_boundary(end)
+            let got = refusal(text.len(), [Splice { at, delete: end - at, insert: "x" }], text)
+            assert got == if fits { Option<InvalidEdit>.None } else { .Some(.SplitsCharacter) }
+        }
+    }
+    let insert = Edit.new(0, [Splice { at: 0, delete: 0, insert: "é" }])?
+    let split = Edit.new(2, [Splice { at: 1, delete: 1, insert: "" }])?
+    assert (try insert.compose(split)) == .Err(.SplitsCharacter)
+}
+
+test "edits made for texts of different lengths are refused" {
+    let two = Edit.unchanged(2)
+    let three = Edit.unchanged(3)
+    assert (try two.transform(three, .Mine)) == .Err(.WrongLength)
+    assert (try two.compose(three)) == .Err(.WrongLength)
+}
+
+test "touching splices become one" {
+    let e = Edit.new(4, [Splice { at: 1, delete: 1, insert: "x" }, Splice { at: 2, delete: 1, insert: "y" }])?
+    assert e.splices().to_vec() == [Splice { at: 1, delete: 2, insert: "xy" }]
+    assert e.apply("abcd")? == "axyd"
+}
+
+// Planted bugs: if the reference test could not see these, it would prove nothing.
+
+priv fn caught(name: str, broken: (Edit, Edit, Tie) -> Option<Edit>) -> verify.BreakVerdict {
+    let proof = verify.check(seed: 7, trials: 2000) { mut t =>
+        random_merge(mut t, broken) ?? false
+    }
+    verify.breaks(name, proof, .{})
+}
+
+priv fn same_tie(mine: Edit, theirs: Edit, _tie: Tie) -> Option<Edit> { real(mine, theirs, .Mine) }
+
+priv fn unshifted(mine: Edit, theirs: Edit, _tie: Tie) -> Option<Edit> {
+    try Edit.new(theirs.len_after(), mine.splices().to_vec())
+}
+
+priv fn no_deletions(mine: Edit, theirs: Edit, tie: Tie) -> Option<Edit> {
+    let kept: Vec<Splice> = []
+    for s in real(mine, theirs, tie)?.splices() { kept.push(Splice { at: s.at, delete: 0, insert: s.insert.clone() }) }
+    try Edit.new(theirs.len_after(), kept)
+}
+
+priv fn loses_text_in_deleted_range(mine: Edit, theirs: Edit, tie: Tie) -> Option<Edit> {
+    let kept: Vec<Splice> = []
+    for s in mine.splices() { if !deletes(theirs, s.at) { kept.push(s.clone()) } }
+    let fewer: Option<Edit> = try Edit.new(mine.len_before(), kept)
+    real(fewer?, theirs, tie)
+}
+
+test "planted merge bugs are caught" {
+    // The harness itself must accept the real code, or "caught" would mean nothing.
+    assert caught("none", real) is verify.BreakVerdict.Survived { .. }
+    verify.assert_all_break([
+        caught("both sides think they are first", same_tie),
+        caught("offsets are not shifted", unshifted),
+        caught("deletions are dropped", no_deletions),
+        caught("text typed in a deleted range is lost", loses_text_in_deleted_range),
+    ])
+}
