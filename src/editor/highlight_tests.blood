@@ -1,0 +1,256 @@
+namespace editor
+
+/// A text being edited and the highlighter told about it.
+priv struct Doc {
+    text: str
+    starts: Vec<u64>
+    h: Highlighter
+}
+
+priv fn starts_of(text: str) -> Vec<u64> {
+    let starts: Vec<u64> = [0]
+    for i in 0..text.len() { if text.byte(i) == '\n' { starts.push(i + 1) } }
+    starts
+}
+
+priv fn Doc.new(file: str, text: str) -> Doc {
+    Doc { text: text.clone(), starts: starts_of(text), h: Highlighter.new(file) }
+}
+
+priv fn Doc.line_of(d: Doc, at: u64) -> u64 {
+    let line: u64 = 0
+    while line + 1 < d.starts.len() && d.starts[line + 1] <= at { line += 1 }
+    line
+}
+
+priv fn Doc.line(d: Doc, i: u64) -> str {
+    let end = if i + 1 < d.starts.len() { d.starts[i + 1] - 1 } else { d.text.len() }
+    d.text[d.starts[i]..end].clone()
+}
+
+/// Replaces `delete` bytes at `at`, and makes the `changed` call that says so.
+priv fn Doc.edit(mut d: Doc, at: u64, delete: u64, insert: str) {
+    let first = d.line_of(at)
+    let removed = d.line_of(at + delete) - first
+    let added = starts_of(insert).len() - 1
+    let text = d.text[0..at].clone()
+    text.push(insert)
+    text.push(d.text[at + delete..d.text.len()])
+    d.text = text
+    d.starts = starts_of(d.text)
+    d.h.changed(first, removed, added)
+}
+
+priv fn Doc.reach(mut d: Doc, end: u64) { d.h.reach(d.text, d.starts, std.num.min(end, d.starts.len())) }
+
+priv fn Doc.spans(d: Doc, i: u64) -> Vec<Span> { d.h.spans(i, d.line(i)) }
+
+priv fn same(a: Vec<Span>, b: Vec<Span>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn covers(spans: Vec<Span>, line: str) -> bool {
+    let end: u64 = 0
+    for s in spans {
+        if s.from != end || s.to <= s.from || s.to > line.len() || !line.is_char_boundary(s.to) { return false }
+        end = s.to
+    }
+    end == line.len()
+}
+
+priv fn is_plain(spans: Vec<Span>) -> bool { spans.len() == 0 || spans.len() == 1 && spans[0].tone == .Plain }
+
+/// Whether `d`, reached as far as `end`, agrees with a highlighter that never saw an edit.
+priv fn agrees(d: Doc, file: str, end: u64) -> bool {
+    let fresh = Doc.new(file, d.text)
+    fresh.reach(fresh.starts.len())
+    for i in 0..d.starts.len() {
+        let got = d.spans(i)
+        if !covers(d.spans(i), d.line(i)) { return false }
+        let right = same(got, fresh.spans(i))
+        if i < end && !right { return false }
+        if !right && !is_plain(d.spans(i)) { return false }
+        if i <= d.h.frontier() && d.h.state(i) != fresh.h.state(i) { return false }
+    }
+    true
+}
+
+priv fn draw_piece(mut t: std.Tape) -> str {
+    let pieces = [
+        "\n", "\n", "\n", "a", "x = 1", " ", "{", "}", "(", ")", "/*", "*/", "//", "#", "\"", "'", "\"\"\"", "'''",
+        "`", "$${", "\\", "/", "r#\"", "\"#", "<<END", "END", "$$(", "=", "let ", "if ", "é", "日", "👍", "\r", "\t",
+    ]
+    pieces[t.pick(pieces.len())].clone()
+}
+
+priv fn draw_text(mut t: std.Tape, max: u64) -> str {
+    let text = ""
+    for _ in 0..t.pick(max + 1) { text.push(draw_piece(mut t)) }
+    text
+}
+
+priv fn draw_file(mut t: std.Tape) -> str {
+    ["a.c", "a.py", "a.js", "a.ts", "a.tsx", "a.rs", "a.blood", "a.sh", "a.kt", "a.sql", "a.rb", "a.yaml", "a.txt"][t.pick(13)].clone()
+}
+
+priv fn random_session(mut t: std.Tape) -> bool {
+    let file = draw_file(mut t)
+    let d = Doc.new(file, draw_text(mut t, 60))
+    for _ in 0..(1 + t.pick(12)) {
+        let at = d.text.floor_char_boundary(t.uint_span(0, d.text.len()))
+        let to = d.text.floor_char_boundary(t.uint_span(at, std.num.min(at + t.pick(20), d.text.len())))
+        d.edit(at, if to > at { to - at } else { 0 }, draw_text(mut t, 6))
+        if t.pick(2) == 0 {
+            let end = t.pick(d.starts.len() + 1)
+            d.reach(end)
+            if !agrees(d, file, end) { return false }
+        }
+    }
+    d.reach(d.starts.len())
+    agrees(d, file, d.starts.len())
+}
+
+test "FILE-4 colours after any edits are those of a fresh highlighter" {
+    verify.property(seed: 41, trials: 1500) { mut t => random_session(mut t) }
+}
+
+test "FILE-4 spans cover each line on character boundaries, whatever is in it" {
+    verify.property(seed: 42, trials: 800) { mut t =>
+        let d = Doc.new(draw_file(mut t), draw_text(mut t, 40))
+        d.reach(t.pick(d.starts.len() + 1))
+        let good = true
+        for i in 0..d.starts.len() { if !covers(d.spans(i), d.line(i)) { good = false } }
+        good
+    }
+}
+
+priv fn tone_of(d: Doc, line: u64) -> syntax.Tone {
+    let spans = d.spans(line)
+    spans[0].tone
+}
+
+priv fn numbered(n: u64) -> str {
+    let text = ""
+    for i in 0..n { text.push("int x$i = $i;\n") }
+    text
+}
+
+/// How many lines the next `reach` lexes.
+priv fn cost(mut d: Doc, end: u64) -> u64 {
+    let before = d.h.lexed
+    d.reach(end)
+    d.h.lexed - before
+}
+
+test "FILE-4 only what is needed is lexed, and little after an edit" {
+    let d = Doc.new("a.c", numbered(999))
+    assert d.starts.len() == 1000
+    assert cost(mut d, 0) == 0
+    assert cost(mut d, 50) == 49
+    assert is_plain(d.spans(500))
+    assert cost(mut d, 1000) == 950
+    assert cost(mut d, 1000) == 0
+
+    d.edit(4, 0, "y")
+    assert cost(mut d, 1000) == 1
+    d.edit(d.starts[500], 0, "\n")
+    assert cost(mut d, 1001) == 2
+    d.edit(d.starts[10], d.starts[20] - d.starts[10], "")
+    assert cost(mut d, 991) <= 1
+    d.edit(d.starts[10], 0, "a\nb\nc\n")
+    assert cost(mut d, 994) == 4
+    assert agrees(d, "a.c", 994)
+}
+
+test "FILE-4 several edits before a reach cost only their own lines" {
+    let d = Doc.new("a.c", numbered(999))
+    d.reach(1000)
+    d.edit(d.starts[900], 0, "y")
+    d.edit(d.starts[3], 0, "one\ntwo\n")
+    d.edit(d.starts[600], d.starts[601] - d.starts[600], "")
+    assert cost(mut d, 1001) <= 7
+    assert agrees(d, "a.c", 1001)
+}
+
+test "FILE-4 opening a block comment recolours what follows, as far as it is drawn" {
+    let d = Doc.new("a.c", numbered(999))
+    d.reach(1000)
+    d.edit(0, 0, "/*")
+    assert cost(mut d, 50) == 49
+    assert tone_of(d, 49) == .Comment
+    assert is_plain(d.spans(600))
+    assert cost(mut d, 1000) == 950
+    assert tone_of(d, 998) == .Comment
+    d.edit(0, 2, "")
+    d.reach(1000)
+    assert tone_of(d, 998) != .Comment
+}
+
+test "FILE-4 typing at the end of the reached lines leaves the rest to do later" {
+    let d = Doc.new("a.c", numbered(999))
+    d.reach(100)
+    d.edit(d.starts[500], 0, "/*")
+    assert cost(mut d, 100) == 0
+    d.reach(1000)
+    assert agrees(d, "a.c", 1000)
+}
+
+test "FILE-4 a very long line is plain and the next carries on as if without it" {
+    let long = ""
+    for _ in 0..(MAX_LINE / 2) { long.push("*/") }
+    long.push(" ")
+    let d = Doc.new("a.c", "/*\n$long\nint x;\n*/ int y;")
+    d.reach(4)
+    assert d.h.lexed == 2
+    assert d.spans(1).len() == 1 && is_plain(d.spans(1))
+    assert tone_of(d, 2) == .Comment
+    assert agrees(d, "a.c", 4)
+
+    let just = ""
+    for _ in 0..MAX_LINE { just.push("1") }
+    let short = Doc.new("a.c", just)
+    assert tone_of(short, 0) == .Number
+
+    let one = ""
+    for _ in 0..200000 { one.push("x = \"y\"; ") }
+    let single = Doc.new("a.js", one)
+    single.reach(1)
+    assert single.h.lexed == 0
+    assert is_plain(single.spans(0))
+}
+
+priv fn speaks(file: str, language: syntax.Lang) needs { std.test.Asserts } {
+    let h = Highlighter.new(file)
+    assert h.state(0).language == language
+}
+
+test "FILE-4 the file name chooses the language, whatever its case" {
+    for f in ["a.c", "a.H", "a.cpp", "a.CC", "a.cxx", "a.hpp", "a.hxx", "a.hh", "A.java", "a.cs", "a.m", "a.mm"] { speaks(f, .C) }
+    for f in ["a.js", "a.jsx", "a.mjs", "a.cjs", "a.ts", "a.TSX", "a.mts", "a.cts", "a.jsonc", "a.json5"] { speaks(f, .WebScript) }
+    for f in ["a.py", "a.PYW", "a.pyi", "a.py3"] { speaks(f, .Python) }
+    for f in ["a.sh", "a.bash", "a.zsh", "a.ksh", "a.fish", "x.mk"] { speaks(f, .Shell) }
+    for f in ["Makefile", "GNUmakefile", "Dockerfile", "dir/DOCKERFILE", "Dockerfile.dev", "Containerfile"] { speaks(f, .Shell) }
+    for f in ["/home/u/.bashrc", ".bash_profile", ".bash_aliases", ".bash_logout", ".profile", ".zshrc", ".zshenv", ".zprofile"] { speaks(f, .Shell) }
+    for f in ["a.go", "a.rb", "Gemfile", "Rakefile"] { speaks(f, .Generic) }
+    speaks("lib.rs", .Rust)
+    speaks("a.blood", .Blood)
+    speaks("a.swift", .Swift)
+    for f in ["a.kt", "a.kts"] { speaks(f, .Kotlin) }
+    speaks("a.b.json", .Json)
+    speaks("a.sql", .Sql)
+    for f in ["a.toml", "a.yaml", "a.yml"] { speaks(f, .Config) }
+    for f in ["a.diff", "a.patch"] { speaks(f, .Diff) }
+    for f in ["", "c", "sh", "python", ".py", "a.", "a.html", "a.htm", "a.xml", "a.css", "a.md", "a.lua", "a.txt", "dir.py/readme"] { speaks(f, .Plain) }
+}
+
+test "FILE-4 an editor colours code by its file type" {
+    let e = Editor.new("fn a() {}", Options { file_name: "a.rs" })
+    e.prepare(1)
+    let code = e.spans(0)
+    assert code[0].tone == .Keyword
+    let plain = Editor.new("fn a() {}", Options { file_name: "a.html" })
+    plain.prepare(1)
+    assert is_plain(plain.spans(0))
+}
