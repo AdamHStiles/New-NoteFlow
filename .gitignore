@@ -39,3 +39,6 @@ __pycache__/
 *.swp
 .DS_Store
 *:Zone.Identifier
+
+# Subagent checkouts
+.claude/worktrees/
