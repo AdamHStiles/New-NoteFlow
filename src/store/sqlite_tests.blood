@@ -1,0 +1,246 @@
+namespace store
+
+const DB: str = "/data/nf.db"
+
+test "ROOM a room comes back as it was created, and its ID is taken only once" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        provide { sql.sqlite.Open(DB, .{}), Sqlite } {
+            Store.create_room(a_room("r"))?
+            assert (try Store.create_room(Room { id: "r", name: "other", password_hash: "other" })) is .Err(.Taken)
+            let found = Store.room("r")? ?? a_room("missing")
+            assert found.id == "r" && found.name == "name of r" && found.password_hash == "hash of r"
+            assert Store.room("R")?.is_none()
+        }
+    }
+}
+
+test "FILE names are unique within a room only, and a file is found only through its room" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        provide { sql.sqlite.Open(DB, .{}), Sqlite } {
+            Store.create_room(a_room("r"))?
+            Store.create_room(a_room("s"))?
+            let f = Store.add_file("r", "a.rs", "one")?
+            let g = Store.add_file("s", "a.rs", "two")?
+            let h = Store.add_file("r", "A.rs", "")?
+            assert (try Store.add_file("r", "a.rs", "three")) is .Err(.Taken)
+            assert (try Store.add_file("nowhere", "a.rs", "")) is .Err(.NoSuchRoom)
+            assert Store.files("r")? == [f.clone(), move h]
+            assert Store.files("s")? == [g.clone()]
+            assert Store.files("nowhere")?.is_empty()
+            assert Store.load_file("r", f.id)?.text() == "one"
+            assert (try Store.load_file("s", f.id)) is .Err(.NoSuchFile)
+            assert (try Store.load_file("r", g.id)) is .Err(.NoSuchFile)
+            assert (try Store.load_file("r", std.u64.MAX)) is .Err(.NoSuchFile)
+        }
+    }
+}
+
+test "STORE-2 a batch with any bad edit saves nothing, in any file" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        provide { sql.sqlite.Open(DB, .{}), Sqlite } {
+            Store.create_room(a_room("r"))?
+            let a = Store.add_file("r", "a", "")?.id
+            let b = Store.add_file("r", "b", "")?.id
+            Store.save_edits([to_file(a, accepted(0, 0, "x", 1, 7, 1))])?
+            let good = accepted(0, 0, "y", 1, 7, 1)
+            let bad: Vec<FileEdit> = [
+                to_file(a, accepted(1, 0, "y", 3, 7, 2)),
+                to_file(a, accepted(1, 0, "y", 1, 7, 2)),
+                to_file(a, accepted(1, 0, "y", 0, 7, 2)),
+                to_file(a, accepted(1, 0, "y", 2, 7, 1)),
+                to_file(a, accepted(1, 0, "y", 2, 7, 3)),
+                to_file(a, accepted(1, 0, "y", 2, 8, 2)),
+            ]
+            for e in bad {
+                assert (try Store.save_edits([to_file(b, good.clone()), to_file(e.file, e.edit.clone())])) is .Err(.Corrupt)
+            }
+            assert (try Store.save_edits([to_file(b, good.clone()), to_file(99, good.clone())])) is .Err(.NoSuchFile)
+            assert Store.load_file("r", a)?.text() == "x"
+            assert Store.load_file("r", b)?.rev() == 0
+            // And the failures left the store usable.
+            Store.save_edits([to_file(b, move good), to_file(a, accepted(1, 1, "z", 2, 7, 2))])?
+            assert Store.load_file("r", a)?.text() == "xz"
+            assert Store.load_file("r", b)?.text() == "y"
+        }
+    }
+}
+
+test "STORE-1 client numbers above 2^63 and odd text round-trip exactly after reopening" {
+    let odd = "'; DROP TABLE rooms; -- \" \\ \u{0} é ✓ 𝄞"
+    let clients: Vec<u64> = [std.u64.MAX, std.i64.MAX.cast_unsigned() + 1, std.i64.MAX.cast_unsigned(), 0]
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let file: u64 = 0
+        provide { sql.sqlite.Open(DB, .{}), Sqlite } {
+            Store.create_room(Room { id: odd.clone(), name: odd.clone(), password_hash: odd.clone() })?
+            file = Store.add_file(odd, odd, odd)?.id
+            let before = odd.len()
+            for i in 0..clients.len() {
+                Store.save_edits([to_file(file, accepted(before + i, 0, "'", i + 1, clients[i], 1))])?
+            }
+            let _ = Store.add_message(odd, odd, odd, std.i64.MIN)?
+        }
+        provide { sql.sqlite.Open(DB, .{}), Sqlite } {
+            let room = Store.room(odd)? ?? a_room("missing")
+            assert room.name == odd && room.password_hash == odd
+            assert Store.files(odd)? == [core.FileInfo { id: file, name: odd.clone() }]
+            let doc = Store.load_file(odd, file)?
+            assert doc.text() == "''''$odd"
+            let .Ok(log) = try doc.since(0) else {
+                assert false
+                return
+            }
+            assert log.len() == 4
+            for i in 0..log.len() { assert log[i].client == clients[i] }
+            assert Store.messages(odd, 9)? == [core.Message { id: 1, sender: odd.clone(), text: odd.clone(), at_ms: std.i64.MIN }]
+            // The client's next edit is recognised as its next one.
+            Store.save_edits([to_file(file, accepted(odd.len() + 4, 0, "'", 5, std.u64.MAX, 2))])?
+        }
+    }
+}
+
+test "STORE-1 a snapshot must be of a saved revision, only moves forward, and loads the same" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        provide { sql.sqlite.Open(DB, .{}), Sqlite } {
+            Store.create_room(a_room("r"))?
+            let f = Store.add_file("r", "a", "")?.id
+            Store.save_edits([to_file(f, accepted(0, 0, "a", 1, 7, 1)), to_file(f, accepted(1, 1, "b", 2, 7, 2))])?
+            assert (try Store.save_snapshot(f, 3, "abc")) is .Err(.Corrupt)
+            assert (try Store.save_snapshot(f, std.u64.MAX, "abc")) is .Err(.Corrupt)
+            assert (try Store.save_snapshot(99, 0, "")) is .Err(.NoSuchFile)
+            Store.save_snapshot(f, 2, "ab")?
+            Store.save_snapshot(f, 1, "a")?
+            let doc = Store.load_file("r", f)?
+            assert doc.text() == "ab" && doc.rev() == 2
+            assert sql"SELECT rev FROM snapshots".query_as<Rev>()? == [Rev { rev: 2 }]
+        }
+    }
+}
+
+@derive(Copy, Eq, Show, sql.Row)
+struct Rev { rev: i64 }
+
+test "CHAT-1 message IDs count up in each room and the latest come oldest first" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        provide { sql.sqlite.Open(DB, .{}), Sqlite } {
+            Store.create_room(a_room("r"))?
+            Store.create_room(a_room("s"))?
+            let one = Store.add_message("r", "ann", "one", 5)?
+            let other = Store.add_message("s", "bob", "other", 6)?
+            let two = Store.add_message("r", "ann", "two", 4)?
+            let three = Store.add_message("r", "ann", "three", 7)?
+            assert one.id == 1 && other.id == 1 && two.id == 2 && three.id == 3
+            assert Store.messages("r", 2)? == [two.clone(), three.clone()]
+            assert Store.messages("r", std.u64.MAX)? == [move one, move two, move three]
+            assert Store.messages("r", 0)?.is_empty()
+            assert Store.messages("nowhere", 5)?.is_empty()
+            assert (try Store.add_message("nowhere", "ann", "hi", 0)) is .Err(.NoSuchRoom)
+        }
+    }
+}
+
+test "STORE-1 stored edits that do not fit together are reported as corrupt" {
+    let damage: Vec<str> = [
+        "DELETE FROM edits WHERE rev = 1",
+        "DELETE FROM edits WHERE rev = 2",
+        "UPDATE edits SET edit = 'SECRET' WHERE rev = 2",
+        "UPDATE edits SET seq = 5 WHERE rev = 2",
+        "UPDATE snapshots SET rev = 9",
+    ]
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for statement in damage {
+            provide { std.sys.MemFs } {
+                let file: u64 = 0
+                provide { sql.sqlite.Open(DB, .{}), Sqlite } {
+                    Store.create_room(a_room("r"))?
+                    file = Store.add_file("r", "a", "")?.id
+                    Store.save_edits([to_file(file, accepted(0, 0, "a", 1, 7, 1)), to_file(file, accepted(1, 1, "b", 2, 7, 2))])?
+                }
+                provide { sql.sqlite.Open(DB, .{}) } {
+                    let _ = sql.frag(statement).exec()?
+                }
+                provide { sql.sqlite.Open(DB, .{}), Sqlite } {
+                    assert (try Store.load_file("r", file)) is .Err(.Corrupt)
+                }
+            }
+        }
+    }
+}
+
+test "a database failure says what failed and nothing about what was being saved" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let failures: u64 = 0
+        // Positions count every disk write since the disk was made, setup included.
+        for at in 1u64..=60 {
+            provide { std.sim.SimDisk, std.sys.SimFs } {
+                provide { sql.sqlite.Open(DB, .{}), Sqlite } {
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+                    let saved = try Store.create_room(Room { id: "SECRET-id", name: "SECRET-name", password_hash: "SECRET-hash" })
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                    match saved {
+                        .Ok(_) => {}
+                        .Err(.Database { detail }) => {
+                            failures += 1
+                            assert detail.starts_with("create_room: ") && !detail.contains("SECRET")
+                        }
+                        .Err(_) => assert false,
+                    }
+                }
+            }
+        }
+        assert failures > 0
+    }
+}
+
+test "opening a database that cannot use WAL fails" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let opened: Option<bool> = try {
+            provide { sql.sqlite.Memory, Sqlite } { Store.room("r")?.is_none() }
+        }
+        assert opened.is_none()
+    }
+}
+
+/// `core.MAX_FILE` bytes of short lines with some two-byte characters.
+fn big_text() -> str {
+    let line = "é xxxxxx\n"
+    let big = std.bytes.Bytes.with_capacity(core.MAX_FILE)
+    while big.len() + line.len() <= core.MAX_FILE { big.push_str(line) }
+    while big.len() < core.MAX_FILE { big.push_byte('\n') }
+    big.to_str() ?? "not UTF-8"
+}
+
+test "FILE-1 a 5 MB file is stored, edited, snapshotted and reloaded" {
+    let text = big_text()
+    assert text.len() == core.MAX_FILE
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let file: u64 = 0
+        let edited = "!$text"
+        provide { sql.sqlite.Open(DB, .{}), Sqlite } {
+            Store.create_room(a_room("r"))?
+            file = Store.add_file("r", "big", text)?.id
+            assert Store.load_file("r", file)?.text() == text
+            Store.save_edits([to_file(file, accepted(core.MAX_FILE, 0, "!", 1, 7, 1))])?
+            Store.save_snapshot(file, 1, edited)?
+        }
+        provide { sql.sqlite.Open(DB, .{}), Sqlite } {
+            assert Store.load_file("r", file)?.text() == edited
+        }
+    }
+}
+
+test "STORE-1 everything survives closing and reopening a database on the real disk" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let dir = std.r#test.TempDir.with_prefix("noteflow-store-")?
+        defer dir.close()?
+        let path = "${dir.path()}/sub/nf.db"
+        let file: u64 = 0
+        provide { sql.sqlite.Open(path, .{}), Sqlite } {
+            Store.create_room(a_room("r"))?
+            file = Store.add_file("r", "a", "hello")?.id
+            Store.save_edits([to_file(file, accepted(5, 5, "!", 1, 7, 1))])?
+        }
+        provide { sql.sqlite.Open(path, .{}), Sqlite } {
+            assert Store.load_file("r", file)?.text() == "hello!"
+        }
+    }
+}

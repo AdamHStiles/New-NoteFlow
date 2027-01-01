@@ -1,0 +1,264 @@
+namespace store
+
+// Power loss before and after every disk write while edits to two files, a snapshot, a new file and
+// a message are saved. The count of acknowledged steps is kept outside the simulated disk.
+
+const SWEPT: str = "/data/nf.db"
+
+/// The state after each step, starting with the state `setup` leaves. See `observe`.
+fn states() -> Vec<str> {
+    [
+        "a=aé@0 s0[] b=b@0 s0[]",
+        "a=1aé@1 s0[7/1] b=1b@1 s0[7/1]",
+        "a=321aé@3 s0[7/1 7/2 8/1] b=21b@2 s0[7/1 8/1]",
+        "a=321aé@3 s2[7/1 7/2 8/1] b=21b@2 s0[7/1 8/1]",
+        "a=321aé@3 s2[7/1 7/2 8/1] b=21b@2 s0[7/1 8/1] c=new@0 s0[]",
+        "a=321aé@3 s2[7/1 7/2 8/1] b=21b@2 s0[7/1 8/1] c=new@0 s0[] ann:hi",
+        "a=321aé@3 s2[7/1 7/2 8/1] b=321b@3 s0[7/1 8/1 7/2] c=1new@1 s0[7/1] ann:hi",
+    ]
+}
+
+/// Steps after the setup, numbered from 1. Files `a`, `b` and `c` have IDs 1, 2 and 3.
+fn step(n: u64) needs { Store } fails { Error } {
+    if n == 1 {
+        Store.save_edits([to_file(1, accepted(3, 0, "1", 1, 7, 1)), to_file(2, accepted(1, 0, "1", 1, 7, 1))])?
+    } else if n == 2 {
+        Store.save_edits([
+            to_file(1, accepted(4, 0, "2", 2, 7, 2)),
+            to_file(2, accepted(2, 0, "2", 2, 8, 1)),
+            to_file(1, accepted(5, 0, "3", 3, 8, 1)),
+        ])?
+    } else if n == 3 {
+        Store.save_snapshot(1, 2, "21aé")?
+    } else if n == 4 {
+        let _ = Store.add_file("r", "c", "new")?
+    } else if n == 5 {
+        let _ = Store.add_message("r", "ann", "hi", 1)?
+    } else {
+        Store.save_edits([to_file(2, accepted(3, 0, "3", 3, 7, 2)), to_file(3, accepted(3, 0, "1", 1, 7, 1))])?
+    }
+}
+
+@derive(Copy, sql.Row)
+struct Snapshot { rev: i64 }
+
+/// Everything stored in room `r`, loaded through the store, and each file's snapshot revision.
+fn observe() -> str needs { Store, sql.Db } fails { Error, sql.Error } {
+    let out: Vec<str> = []
+    for file in Store.files("r")? {
+        let doc = Store.load_file("r", file.id)?
+        let .Ok(log) = try doc.since(0) else { return "no log" }
+        let ids: Vec<str> = []
+        for a in log { ids.push("${a.client}/${a.seq}") }
+        let id = file.id.cast_signed()
+        let snapshot = sql"SELECT rev FROM snapshots WHERE file = $id".query_as<Snapshot>()?
+        out.push("${file.name}=${doc.text().to_owned()}@${doc.rev()} s${snapshot[0].rev}[${std.text.join(ids, " ")}]")
+    }
+    for m in Store.messages("r", 10)? { out.push("${m.sender}:${m.text}") }
+    std.text.join(out, " ")
+}
+
+@derive(Copy, Eq)
+enum Plant {
+    None,
+    /// Count a step as acknowledged before doing it.
+    AckEarly,
+    /// The store on the database as `sql.sqlite` opens it: `synchronous = NORMAL`.
+    Normal,
+    /// `FULL` set once after opening, not for each transaction.
+    FullOnce,
+}
+
+@derive(Copy)
+struct Plan {
+    plant: Plant
+    steps: u64
+    /// The disk write position at which to inject an error, or 0.
+    fault_at: u64 = 0
+}
+
+fn play_steps(plan: Plan, acked: std.sync.Atomic<u64>) needs { Store, std.sim.Disk } fails { Error } {
+    for n in 1..=plan.steps {
+        if plan.plant is .AckEarly { std.sync.Atomic.store(acked, n, .SeqCst) }
+        if n == 1 && plan.fault_at > 0 {
+            // A disk error during the first step. Carry on, as a server would.
+            let first = try step(n)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            if first.is_err() && Store.load_file("r", 1)?.rev() == 0 { step(n)? }
+        } else {
+            step(n)?
+        }
+        std.sync.Atomic.store(acked, n, .SeqCst)
+    }
+}
+
+fn play(plan: Plan, acked: std.sync.Atomic<u64>) needs { std.sim.Disk, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error } {
+    if plan.plant is .Normal || plan.plant is .FullOnce {
+        provide { std.mem.Arena, sql.sqlite.Open(SWEPT, .{}) } {
+            if plan.plant is .FullOnce { sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")? }
+            provide { Tables } { play_steps(plan, acked)? }
+        }
+    } else {
+        provide { std.mem.Arena, sql.sqlite.Open(SWEPT, .{}), Sqlite } { play_steps(plan, acked)? }
+    }
+}
+
+fn prepare_disk() needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error } {
+    provide { std.mem.Arena, sql.sqlite.Open(SWEPT, .{}), Sqlite } {
+        Store.create_room(a_room("r"))?
+        let _ = Store.add_file("r", "a", "aé")?
+        let _ = Store.add_file("r", "b", "b")?
+    }
+}
+
+fn recover() -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error } {
+    provide { std.mem.Arena, sql.sqlite.Open(SWEPT, .{}), Sqlite } { observe()?.clone() }
+}
+
+/// Summed over every crash check.
+@derive(Copy)
+struct Seen {
+    checks: u64
+    /// Recoveries that lacked an acknowledged step.
+    lost: u64
+    /// Recoveries that failed, or found a state no sequence of whole steps gives.
+    broken: u64
+}
+
+service Tally {
+    fn seen() -> Seen;
+}
+
+fn io_fail() -> std.sys.IoError { std.sys.io(std.sys.IoKind.Invalid, SWEPT) }
+
+layer Target(plan: Plan): std.sim.CutSweepTarget, Tally needs { std.sim.Disk, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let acked: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let checks: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let lost: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let broken: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+
+    fn setup() fails { std.sys.IoError } {
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, subsector_tear: true })
+        std.sync.Atomic.store(acked, 0u64, .SeqCst)
+        let made: Option<()> = try prepare_disk()
+        if made.is_none() { fail io_fail() }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: plan.fault_at, space: 0, subsector_tear: true })
+    }
+
+    fn run() fails { std.sys.IoError } {
+        let ran: Option<()> = try play(plan, acked)
+        if ran.is_none() { fail io_fail() }
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, subsector_tear: true })
+        let _ = std.sync.Atomic.fetch_add(checks, 1u64, .SeqCst)
+        let want = std.sync.Atomic.load(acked, .SeqCst)
+        let got: Option<str> = try recover()
+        if got is .Some(found) {
+            let all = states()
+            for i in 0..all.len() {
+                if all[i] == found {
+                    // At most the one step in flight may have landed without being acknowledged.
+                    if i >= want && i <= want + 1 { return true }
+                    if i < want {
+                        let _ = std.sync.Atomic.fetch_add(lost, 1u64, .SeqCst)
+                        return false
+                    }
+                }
+            }
+        }
+        let _ = std.sync.Atomic.fetch_add(broken, 1u64, .SeqCst)
+        false
+    }
+
+    fn seen() -> Seen {
+        Seen {
+            checks: std.sync.Atomic.load(checks, .SeqCst),
+            lost: std.sync.Atomic.load(lost, .SeqCst),
+            broken: std.sync.Atomic.load(broken, .SeqCst),
+        }
+    }
+}
+
+@derive(Copy)
+struct Report { sweep: std.sim.CutSweep, seen: Seen }
+
+fn sweep() -> Report needs { std.sim.Disk, std.sim.CutSweepTarget, Tally } fails { std.sys.IoError } {
+    let s = std.sim.sim_fs_cut_sweep()?
+    let seen = Tally.seen()
+    let (at, before) = s.first_bad()
+    dbg("edges=${s.edges()} checks=${s.checks()} lost=${seen.lost} broken=${seen.broken} first_bad=($at, $before)")
+    Report { sweep: s, seen }
+}
+
+fn assert_durable(r: Report) {
+    assert r.sweep.baseline() && r.sweep.passed()
+    assert r.sweep.edges() >= 20
+    // Every check reached the comparison.
+    assert r.seen.checks == r.sweep.checks()
+}
+
+fn assert_loses(r: Report) {
+    assert r.sweep.baseline() && !r.sweep.passed()
+    assert r.seen.lost > 0
+}
+
+/// Whether a disk error at write position `at`, during step 1, replaces the writer connection.
+fn replaces_writer(at: u64) -> bool needs { std.sim.Disk, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, sql.Error } {
+    prepare_disk()?
+    provide { sql.sqlite.Open(SWEPT, .{}), Sqlite } {
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+        let first = try step(1)
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        first.is_err() && sql.sqlite.Sqlite.pragma_i64("synchronous")? == 1
+    }
+}
+
+/// The first such position. Positions count every disk write since the disk was made.
+const WRITER_FAULT: u64 = 72
+
+test "STORE-2 power loss loses no acknowledged step and leaves no half step" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sim.SimDisk, std.sys.SimFs, Target(Plan { plant: .None, steps: 6 }) } {
+        assert_durable(sweep()?)
+    }
+}
+
+test "STORE-2 power loss after a disk error loses no acknowledged step" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sim.SimDisk, std.sys.SimFs, Target(Plan { plant: .None, steps: 3, fault_at: WRITER_FAULT }) } {
+        assert_durable(sweep()?)
+    }
+}
+
+test "STORE-2 the disk error that sweep injects does replace the writer" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sim.SimDisk, std.sys.SimFs } {
+        let found: u64 = 0
+        for at in 1u64..=200 {
+            std.sim.Disk.run(std.sim.SimOp.Reset)?
+            if replaces_writer(at)? {
+                found = at
+                break
+            }
+        }
+        dbg("first replacing position: $found")
+        assert found == WRITER_FAULT
+    }
+}
+
+test "STORE-2 the sweep catches an early acknowledgment" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sim.SimDisk, std.sys.SimFs, Target(Plan { plant: .AckEarly, steps: 2 }) } {
+        assert_loses(sweep()?)
+    }
+}
+
+test "STORE-2 the sweep catches synchronous NORMAL" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sim.SimDisk, std.sys.SimFs, Target(Plan { plant: .Normal, steps: 2 }) } {
+        assert_loses(sweep()?)
+    }
+}
+
+test "STORE-2 the sweep catches FULL being lost with a replaced writer" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sim.SimDisk, std.sys.SimFs, Target(Plan { plant: .FullOnce, steps: 2, fault_at: WRITER_FAULT }) } {
+        assert_loses(sweep()?)
+    }
+}
