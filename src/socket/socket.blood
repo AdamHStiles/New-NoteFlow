@@ -8,6 +8,9 @@ pub struct Config {
     /// Counted by the address the socket comes from, so behind a proxy raise it to
     /// `max_connections`.
     pub max_per_ip: u64 = 64,
+    /// Take the client's address from the last `X-Forwarded-For` entry, which is the one the proxy
+    /// added itself. Only for a server that nobody can reach except through the proxy.
+    pub behind_proxy: bool = false,
     /// How long a client has to send its whole upgrade request.
     pub handshake_timeout_ns: u64 = 10_000_000_000,
     pub max_head_bytes: u64 = 8192,
@@ -32,7 +35,8 @@ pub struct Config {
 
 @derive(Eq, Show)
 pub enum Event {
-    /// `peer` is an IP address, or empty on a simulated network, which has none to give.
+    /// `peer` is an IP address, or empty on a simulated network, which has none to give, and
+    /// for a proxy that did not add one.
     /// `path` is the request target as sent, query included.
     Opened { conn: u64, peer: str, path: str },
     Text { conn: u64, text: str },

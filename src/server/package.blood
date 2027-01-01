@@ -1,0 +1,10 @@
+Package {
+    name: "server"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "core", caps: [] }
+        Dep { name: "access", caps: [.Random], allow_ffi: true }
+        Dep { name: "store", caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

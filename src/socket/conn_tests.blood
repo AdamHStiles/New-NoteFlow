@@ -72,6 +72,22 @@ fn refusal(head: str, cfg: Config) -> str {
     std.text.from_utf8_lossy(take(mut c).view_of())
 }
 
+/// The address a connection is given when its request carries `extra`.
+fn peer_for(extra: str, behind_proxy: bool) -> str {
+    let c: Conn = Conn.new(1, "10.0.0.1", 0, Config { behind_proxy })
+    let events: Vec<Event> = feed(mut c, bytes(request(extra)), Config { behind_proxy })
+    if events.len() == 1 && events[0] is .Opened { peer, .. } { peer.clone() } else { "no event" }
+}
+
+test "ROOM-3 behind a proxy the address is the one the proxy added" {
+    assert peer_for("X-Forwarded-For: 5.6.7.8\r\n", true) == "5.6.7.8"
+    assert peer_for("X-Forwarded-For: 9.9.9.9, 5.6.7.8\r\n", true) == "5.6.7.8"
+    assert peer_for("X-Forwarded-For: 9.9.9.9\r\nx-forwarded-for: 2001:db8::1\r\n", true) == "2001:db8::1"
+    assert peer_for("X-Forwarded-For: 5.6.7.8, junk\r\n", true) == ""
+    assert peer_for("", true) == ""
+    assert peer_for("X-Forwarded-For: 5.6.7.8\r\n", false) == "10.0.0.1"
+}
+
 test "handshake: accepted with the RFC's sample key" {
     let c: Conn = Conn.new(7, "1.2.3.4", 0, Config {})
     let events: Vec<Event> = feed(mut c, bytes(request("")), Config {})

@@ -1,0 +1,390 @@
+/// Everything the server decides: who is in which room, which files are open, and who is told
+/// what. It never touches a socket or hashes a password. It queues `Out`s for the event loop.
+namespace server
+
+pub enum Out {
+    Send { conn: u64, text: str }
+    /// This person has given a room's password, so larger messages are fine from now on.
+    Trust { conn: u64 }
+    Disconnect { conn: u64 }
+    /// Slow work for another thread. Its result comes back through `Hub.answer`.
+    Work { job: Job }
+}
+
+pub struct Job {
+    pub conn: u64
+    pub password: std.Redacted<str>
+    pub kind: JobKind
+}
+
+pub enum JobKind {
+    Hash
+    /// `.None` when there is no such room. That must take as long as a wrong password.
+    Check { stored: Option<str> }
+}
+
+pub enum Answer { Hashed { hash: str }, Checked { right: bool }, Failed }
+
+/// `mono_ns` never goes back. `wall_ms` is the time of day, since 1970.
+@derive(Copy)
+pub struct Now { pub mono_ns: u64, pub wall_ms: i64 }
+
+priv struct Person {
+    ip: str
+    room: Option<str>
+    name: str
+    /// The client ID this person has for each file they have open.
+    clients: Map<u64, u64>
+    asking: Option<Asking>
+}
+
+priv enum Asking { Create { name: str }, Join { room: str, name: str } }
+
+priv struct OpenFile {
+    doc: core.Document
+    viewers: Vec<u64>
+    /// The revision of the newest snapshot, as far as we know.
+    snapshot: u64
+}
+
+pub struct Hub {
+    priv people: Map<u64, Person>
+    /// The connections in each room that has any.
+    priv rooms: Map<str, Vec<u64>>
+    priv files: Map<u64, OpenFile>
+    priv guard: access.Guard
+    priv creating: access.Throttle
+    priv jobs: u64
+    /// Accepted in memory but not on disk yet.
+    priv unsaved: Vec<store.FileEdit>
+    /// Who has an unsaved edit waiting in `out`.
+    priv told: Set<u64>
+    priv out: Vec<Out>
+}
+
+priv const MAX_JOBS: u64 = 64
+priv const MAX_FILES: u64 = 200
+priv const OLD_MESSAGES: u64 = 200
+priv const SNAPSHOT_EVERY: u64 = 500
+/// New rooms from one address: 5 at once, then one every 10 minutes.
+priv const CREATE_LIMIT: access.Limit = access.Limit { burst: 5, seconds: 600 }
+
+pub fn Hub.new() -> Hub needs { std.sys.Random } fails { std.os.Errno } {
+    Hub {
+        people: Map.new(), rooms: Map.new(), files: Map.new(),
+        guard: access.Guard.new()?, creating: access.Throttle.new(CREATE_LIMIT, 100_000)?,
+        jobs: 0, unsaved: [], told: Set.new(), out: [],
+    }
+}
+
+/// `ip` as `access.Guard` wants it.
+pub fn Hub.opened(mut h: Hub, conn: u64, ip: str) {
+    h.people.insert(conn, Person { ip: ip.clone(), room: .None, name: "", clients: Map.new(), asking: .None })
+}
+
+pub fn Hub.closed(mut h: Hub, conn: u64) needs { store.Store } {
+    h.leave(conn)
+    let _ = h.people.remove(conn)
+}
+
+pub fn Hub.heard(mut h: Hub, conn: u64, text: str, now: Now) needs { store.Store, std.sys.Random } {
+    if !h.people.contains(conn) { return }
+    let request: Option<core.Request> = try std.json.decode<core.Request>(text)
+    let .Some(r) = request else { h.refuse(conn, .BadMessage); return }
+    let refused: Option<core.Refusal> = (try h.handle(conn, r, now)).err()
+    if refused is .Some(why) { h.refuse(conn, why) }
+}
+
+/// Saves what was accepted and hands over everything to be done, in order. Nobody is told about
+/// an edit before it is on disk. Call it once after each batch of events.
+pub fn Hub.flush(mut h: Hub) -> Vec<Out> needs { store.Store } {
+    h.save()
+    std.mem.replace(mut h.out, [])
+}
+
+/// The result of a `Job`. Call it exactly once for each, also if the connection is gone.
+pub fn Hub.answer(mut h: Hub, conn: u64, answer: Answer) needs { store.Store, std.sys.Random } {
+    h.jobs -= 1
+    let asking: Option<Asking> = .None
+    let ip = ""
+    let _ = h.people.modify(conn) { mut p =>
+        asking = p.asking.take()
+        ip = p.ip.clone()
+    }
+    let done: Result<(), core.Refusal> = match (asking, answer) {
+        (.None, _) => .Ok(()),
+        (.Some(.Create { name }), .Hashed { hash }) => try h.create(conn, name, hash),
+        (.Some(.Join { room, name }), .Checked { right: true }) => {
+            h.guard.succeeded(room, ip)
+            try h.join(conn, room, name)
+        },
+        (.Some(.Join { .. }), .Checked { right: false }) => .Err(.WrongRoomOrPassword),
+        _ => .Err(.ServerTrouble),
+    }
+    if done is .Err(why) { h.refuse(conn, why) }
+}
+
+priv fn Hub.handle(mut h: Hub, conn: u64, r: core.Request, now: Now) needs { store.Store, std.sys.Random } fails { core.Refusal } {
+    match r {
+        .CreateRoom { protocol, name, password } => {
+            if protocol != core.PROTOCOL { fail .Protocol }
+            let name = valid(try core.clean_room_name(name), .BadRoomName)?
+            let password = valid(try core.clean_password(password), .BadPassword)?
+            h.can_ask(conn)?
+            let ip = h.person(conn)?.ip.clone()
+            let seconds = h.creating.wait(ip, now.mono_ns)
+            if seconds > 0 { fail .TryLater { seconds } }
+            h.creating.charge(ip, now.mono_ns)
+            h.ask(conn, .Create { name }, password, .Hash)
+        },
+        .JoinRoom { protocol, room, password, name } => {
+            if protocol != core.PROTOCOL { fail .Protocol }
+            let name = valid(try core.clean_display_name(name), .BadDisplayName)?
+            // Could not be right, so there is nothing to hide by doing the work.
+            if !core.is_room_id(room) || password.len() > 256 { fail .WrongRoomOrPassword }
+            h.can_ask(conn)?
+            let ip = h.person(conn)?.ip.clone()
+            let found = trouble(try store.Store.room(room))?
+            let seconds = h.guard.attempt(room, ip, now.mono_ns)
+            if seconds > 0 { fail .TryLater { seconds } }
+            h.leave(conn)
+            let stored: Option<str> = match found { .Some(f) => .Some(f.password_hash.clone()), .None => .None }
+            h.ask(conn, .Join { room: room.clone(), name }, password, .Check { stored })
+        },
+        .Chat { text } => {
+            let room = h.room_of(conn)?
+            let text = valid(try core.clean_chat(text), .BadMessage)?
+            let sender = h.person(conn)?.name.clone()
+            let message = trouble(try store.Store.add_message(room, sender, text, now.wall_ms))?
+            h.tell_room(room, core.Notice.Chatted { message })
+        },
+        .AddFile { name, text } => {
+            let room = h.room_of(conn)?
+            let name = valid(try core.clean_file_name(name), .BadFileName)?
+            let cleaned: Result<str, core.BadInput> = try core.clean_file_text(text)
+            if cleaned is .Err(.TooLong) { fail .FileTooLarge }
+            let text = valid(cleaned, .NotText)?
+            if trouble(try store.Store.files(room))?.len() >= MAX_FILES { fail .TooManyFiles }
+            let file = trouble(try store.Store.add_file(room, name, text))?
+            h.tell_room(room, core.Notice.FileAdded { file })
+        },
+        .OpenFile { file } => {
+            h.open(conn, file)?
+            let client: u64 = 0
+            while client == 0 { client = random_u64()? }
+            h.view_file(conn, file, client)
+            let i = h.files.index_of(file) catch { NotFound => fail .NoSuchFile }
+            let rev = h.files.values_view()[i].doc.rev()
+            let text = h.files.values_view()[i].doc.text().to_owned()
+            h.tell(conn, core.Notice.FileOpened { file, client, rev, text })
+        },
+        .ResumeFile { file, client, rev } => {
+            // 0 is what other people's edits are marked with.
+            if client == 0 { fail .OutOfSync { file } }
+            h.open(conn, file)?
+            let i = h.files.index_of(file) catch { NotFound => fail .NoSuchFile }
+            let missed: Option<Vec<core.Accepted>> = try h.files.values_view()[i].doc.since(rev)
+            let .Some(missed) = missed else { h.close_file(conn, file); fail .OutOfSync { file } }
+            h.view_file(conn, file, client)
+            h.tell(conn, core.Notice.FileResumed { file })
+            for edit in missed { h.tell(conn, core.Notice.Edited { file, edit: edit.seen_by(client) }) }
+        },
+        .CloseFile { file } => h.close_file(conn, file),
+        .Submit { file, edit } => h.submit(conn, file, edit)?,
+    }
+}
+
+priv fn Hub.submit(mut h: Hub, conn: u64, file: u64, s: core.Submission) fails { core.Refusal } {
+    let .Some(client) = h.person(conn)?.clients.lookup(file) else { fail .OutOfSync { file } }
+    if s.client != client { fail .OutOfSync { file } }
+    let added: u64 = 0
+    let removed: u64 = 0
+    for p in s.edit.splices() {
+        if p.insert.contains("\r") || p.insert.contains("\0") { fail .OutOfSync { file } }
+        added += p.insert.len()
+        removed += p.delete
+    }
+    let accepted: Option<core.Accepted> = .None
+    let viewers: Vec<u64> = []
+    let ok = false
+    let _ = h.files.modify(file) { mut f =>
+        // Shrinking is always allowed. `removed` cannot exceed the length of the edit's own text.
+        if added <= removed || f.doc.text().len() + (added - removed) <= core.MAX_FILE {
+            let result: Result<Option<core.Accepted>, core.Rejected> = try f.doc.submit(s)
+            if result is .Ok(a) {
+                ok = true
+                accepted = a.clone()
+                viewers = f.viewers.clone()
+            }
+        }
+    }
+    if !ok { fail .OutOfSync { file } }
+    let .Some(a) = accepted else { return }
+    h.unsaved.push(store.FileEdit { file, edit: a.clone() })
+    let others = std.json.encode(core.Notice.Edited { file, edit: a.seen_by(0) })
+    for v in viewers {
+        let _ = h.told.insert(v)
+        if v == conn { h.tell(v, core.Notice.Edited { file, edit: a.clone() }) }
+        else { h.out.push(.Send { conn: v, text: others.clone() }) }
+    }
+}
+
+/// Puts accepted edits on disk. If that fails, memory is ahead of the disk, so the files are
+/// forgotten and everyone viewing them is disconnected. They come back, resume from what was
+/// saved and send their edits again.
+priv fn Hub.save(mut h: Hub) needs { store.Store } {
+    if h.unsaved.is_empty() { return }
+    let edits = std.mem.replace(mut h.unsaved, [])
+    let told = std.mem.replace(mut h.told, Set.new())
+    let files: Set<u64> = Set.new()
+    for e in edits { let _ = files.insert(e.file) }
+    let saved: Result<(), store.Error> = try store.Store.save_edits(edits)
+    if saved.is_ok() {
+        for file in files.items_view() { h.snapshot(file, SNAPSHOT_EVERY) }
+        return
+    }
+    let gone = told
+    for file in files.items_view() {
+        if h.files.remove(file) is .Some(f) { for v in f.viewers { let _ = gone.insert(v) } }
+    }
+    let kept: Vec<Out> = []
+    for o in h.out {
+        let drop = match o { .Send { conn, .. } => gone.contains(conn), _ => false }
+        if !drop { kept.push(o.clone()) }
+    }
+    h.out = kept
+    for conn in gone.items_view() {
+        h.leave(conn)
+        h.out.push(.Disconnect { conn })
+    }
+}
+
+/// A snapshot only saves time later, so failing to write one is no trouble.
+priv fn Hub.snapshot(mut h: Hub, file: u64, after: u64) needs { store.Store } {
+    let _ = h.files.modify(file) { mut f =>
+        let rev = f.doc.rev()
+        if rev >= f.snapshot + after {
+            let saved: Result<(), store.Error> = try store.Store.save_snapshot(file, rev, f.doc.text().to_owned())
+            if saved.is_ok() { f.snapshot = rev }
+        }
+    }
+}
+
+/// Loads a file of this person's room unless it is open already, with everything in it saved.
+priv fn Hub.open(mut h: Hub, conn: u64, file: u64) needs { store.Store } fails { core.Refusal } {
+    h.save()
+    let room = h.room_of(conn)?
+    let known = false
+    for f in trouble(try store.Store.files(room))? { if f.id == file { known = true } }
+    if !known { fail .NoSuchFile }
+    if h.files.contains(file) { return }
+    let doc = trouble(try store.Store.load_file(room, file))?
+    h.files.insert(file, OpenFile { snapshot: doc.rev(), doc, viewers: [] })
+}
+
+priv fn Hub.view_file(mut h: Hub, conn: u64, file: u64, client: u64) {
+    let _ = h.files.modify(file) { mut f => if !f.viewers.contains(conn) { f.viewers.push(conn) } }
+    let _ = h.people.modify(conn) { mut p => p.clients.insert(file, client) }
+}
+
+priv fn Hub.close_file(mut h: Hub, conn: u64, file: u64) needs { store.Store } {
+    let _ = h.people.modify(conn) { mut p => { let _ = p.clients.remove(file) } }
+    let empty = false
+    let _ = h.files.modify(file) { mut f =>
+        f.viewers = f.viewers.filter { v => v != conn }
+        empty = f.viewers.is_empty()
+    }
+    if !empty { return }
+    h.save()
+    h.snapshot(file, 1)
+    let _ = h.files.remove(file)
+}
+
+priv fn Hub.leave(mut h: Hub, conn: u64) needs { store.Store } {
+    let room: Option<str> = .None
+    let files: Vec<u64> = []
+    let _ = h.people.modify(conn) { mut p =>
+        room = p.room.take()
+        files = p.clients.keys()
+    }
+    for file in files { h.close_file(conn, file) }
+    let .Some(room) = room else { return }
+    let left = h.rooms.take_or(room, []).filter { c => c != conn }
+    if left.is_empty() { return }
+    let count = left.len()
+    h.rooms.insert(room.clone(), left)
+    h.tell_room(room, core.Notice.People { count })
+}
+
+priv fn Hub.create(mut h: Hub, conn: u64, name: str, hash: str) needs { store.Store, std.sys.Random } fails { core.Refusal } {
+    let id = (try access.new_room_id()).ok() ?? fail core.Refusal.ServerTrouble
+    trouble(try store.Store.create_room(store.Room { id: id.clone(), name: name.clone(), password_hash: hash.clone() }))?
+    h.tell(conn, core.Notice.RoomCreated { room: id })
+}
+
+priv fn Hub.join(mut h: Hub, conn: u64, room: str, name: str) needs { store.Store } fails { core.Refusal } {
+    let .Some(info) = trouble(try store.Store.room(room))? else { fail .ServerTrouble }
+    let files = trouble(try store.Store.files(room))?
+    let messages = trouble(try store.Store.messages(room, OLD_MESSAGES))?
+    let _ = h.people.modify(conn) { mut p =>
+        p.room = .Some(room.clone())
+        p.name = name.clone()
+    }
+    let here = h.rooms.lookup(room) ?? []
+    here.push(conn)
+    let people = here.len()
+    for other in here { if other != conn { h.tell(other, core.Notice.People { count: people }) } }
+    h.rooms.insert(room.clone(), here)
+    h.out.push(.Trust { conn })
+    h.tell(conn, core.Notice.Joined { name: info.name.clone(), people, files, messages })
+}
+
+/// One password at a time each, and not too many at once in all.
+priv fn Hub.can_ask(h: Hub, conn: u64) fails { core.Refusal } {
+    if h.person(conn)?.asking.is_some() || h.jobs >= MAX_JOBS { fail .TryLater { seconds: 1 } }
+}
+
+priv fn Hub.ask(mut h: Hub, conn: u64, asking: Asking, password: str, kind: JobKind) {
+    let _ = h.people.modify(conn) { mut p => p.asking = .Some(asking.clone()) }
+    h.jobs += 1
+    h.out.push(.Work { job: Job { conn, password: std.Redacted.new(password.clone()), kind: kind.clone() } })
+}
+
+priv fn Hub.person(h: Hub, conn: u64) -> view Person from { h } fails { core.Refusal } {
+    h.people.get_view(conn) ?? fail core.Refusal.NotInRoom
+}
+
+priv fn Hub.room_of(h: Hub, conn: u64) -> str fails { core.Refusal } {
+    match h.person(conn)?.room { .Some(r) => r.clone(), .None => fail .NotInRoom }
+}
+
+priv fn Hub.tell(mut h: Hub, conn: u64, notice: core.Notice) {
+    h.out.push(.Send { conn, text: std.json.encode(notice) })
+}
+
+priv fn Hub.tell_room(mut h: Hub, room: str, notice: core.Notice) {
+    let text = std.json.encode(notice)
+    for conn in h.rooms.lookup(room) ?? [] { h.out.push(.Send { conn, text: text.clone() }) }
+}
+
+priv fn Hub.refuse(mut h: Hub, conn: u64, why: core.Refusal) { h.tell(conn, core.Notice.Refused { why }) }
+
+priv fn random_u64() -> u64 needs { std.sys.Random } fails { core.Refusal } {
+    let bytes = (try std.sys.Random.bytes(8)).ok() ?? fail core.Refusal.ServerTrouble
+    let n: u64 = 0
+    for b in bytes { n = (n << 8) | b.to_u64() }
+    n
+}
+
+priv fn valid(move r: Result<str, core.BadInput>, why: core.Refusal) -> str fails { core.Refusal } {
+    r.ok() ?? fail why
+}
+
+priv fn trouble<T>(move r: Result<T, store.Error>) -> T fails { core.Refusal } {
+    let why = match r {
+        .Err(.Taken) => core.Refusal.FileNameTaken,
+        .Err(.NoSuchFile) => core.Refusal.NoSuchFile,
+        _ => core.Refusal.ServerTrouble,
+    }
+    r.ok() ?? fail why
+}

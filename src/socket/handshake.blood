@@ -2,7 +2,7 @@
 namespace socket
 
 priv enum Request {
-    Upgrade { path: str, accept: str },
+    Upgrade { path: str, accept: str, forwarded: str },
     Refused { status: str },
 }
 
@@ -19,6 +19,7 @@ priv fn read_request(head: str, allowed_origins: Vec<str>) -> Request {
     let keys: u64 = 0
     let accept: str = ""
     let forbidden: bool = false
+    let forwarded: str = ""
     for i in 1..lines.len() {
         let line: str = lines[i].clone()
         if line == "" { continue }
@@ -39,6 +40,9 @@ priv fn read_request(head: str, allowed_origins: Vec<str>) -> Request {
         } else if name == "sec-websocket-key" {
             keys += 1
             accept = http.websocket_accept_key(value)
+        } else if name == "x-forwarded-for" {
+            let hops: Vec<str> = value.split(",")
+            forwarded = hops[hops.len() - 1].trim().clone()
         } else if name == "origin" {
             forbidden = forbidden || !allowed_origins.contains(value)
         }
@@ -47,7 +51,11 @@ priv fn read_request(head: str, allowed_origins: Vec<str>) -> Request {
     if version != "13" { return .Refused { status: "426 Upgrade Required" } }
     if !host || keys != 1 || accept == "" { return bad }
     if forbidden { return .Refused { status: "403 Forbidden" } }
-    .Upgrade { path: parts[1].clone(), accept }
+    .Upgrade { path: parts[1].clone(), accept, forwarded: if is_ip(forwarded) { forwarded } else { "" } }
+}
+
+priv fn is_ip(s: str) -> bool {
+    (try std.sys.Ipv4Addr.parse(s)).is_ok() || (try std.sys.Ipv6Addr.parse(s)).is_ok()
 }
 
 priv fn visible_path(path: str) -> bool {

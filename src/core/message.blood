@@ -66,6 +66,7 @@ pub enum Refusal {
     BadFileName
     FileNameTaken
     FileTooLarge
+    TooManyFiles
     /// Files must be UTF-8 text with LF line endings.
     NotText
     BadMessage
