@@ -130,7 +130,7 @@ test "CHAT-1 messages are trimmed, not blank, and may have line breaks" {
     assert refused(try clean_chat(" \r\n\t "), .Blank)
     assert refused(try clean_chat("\u{200b}\n\u{feff}"), .Blank)
     assert refused(try clean_chat("a\0b"), .Forbidden)
-    assert refused(try clean_chat("a\tb"), .Forbidden)
+    assert clean_chat("if x {\n\ty()\n}")? == "if x {\n\ty()\n}"
     assert refused(try clean_chat("a\u{1b}[2J"), .Forbidden)
     assert clean_chat(times("é", 4000))?.len() == 8000
     assert clean_chat("  ${times("a", 4000)}  ")?.len() == 4000

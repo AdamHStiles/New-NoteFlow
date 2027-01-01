@@ -66,7 +66,7 @@ pub fn clean_chat(text: str) -> str fails { BadInput } {
     if !has_visible(trimmed) { fail .Blank }
     for c in trimmed.chars() {
         let u: u32 = c
-        if is_control(u) && u != '\n' { fail .Forbidden }
+        if is_control(u) && u != '\n' && u != '\t' { fail .Forbidden }
     }
     if !fits(trimmed, 4000) { fail .TooLong }
     trimmed
