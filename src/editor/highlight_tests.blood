@@ -85,7 +85,7 @@ priv fn draw_piece(mut t: std.Tape) -> str {
     pieces[t.pick(pieces.len())].clone()
 }
 
-priv fn draw_text(mut t: std.Tape, max: u64) -> str {
+priv fn draw_code(mut t: std.Tape, max: u64) -> str {
     let text = ""
     for _ in 0..t.pick(max + 1) { text.push(draw_piece(mut t)) }
     text
@@ -97,11 +97,11 @@ priv fn draw_file(mut t: std.Tape) -> str {
 
 priv fn random_session(mut t: std.Tape) -> bool {
     let file = draw_file(mut t)
-    let d = Doc.new(file, draw_text(mut t, 60))
+    let d = Doc.new(file, draw_code(mut t, 60))
     for _ in 0..(1 + t.pick(12)) {
         let at = d.text.floor_char_boundary(t.uint_span(0, d.text.len()))
         let to = d.text.floor_char_boundary(t.uint_span(at, std.num.min(at + t.pick(20), d.text.len())))
-        d.edit(at, if to > at { to - at } else { 0 }, draw_text(mut t, 6))
+        d.edit(at, if to > at { to - at } else { 0 }, draw_code(mut t, 6))
         if t.pick(2) == 0 {
             let end = t.pick(d.starts.len() + 1)
             d.reach(end)
@@ -118,7 +118,7 @@ test "FILE-4 colours after any edits are those of a fresh highlighter" {
 
 test "FILE-4 spans cover each line on character boundaries, whatever is in it" {
     verify.property(seed: 42, trials: 800) { mut t =>
-        let d = Doc.new(draw_file(mut t), draw_text(mut t, 40))
+        let d = Doc.new(draw_file(mut t), draw_code(mut t, 40))
         d.reach(t.pick(d.starts.len() + 1))
         let good = true
         for i in 0..d.starts.len() { if !covers(d.spans(i), d.line(i)) { good = false } }
