@@ -115,12 +115,26 @@ What the client has to do:
 
 Choices made here: uploading a file name that already exists in the room is refused, since replacing it would throw away other people's edits. Clients never see each other's IDs, because an ID is what lets a client resume its own edits. Opening a file loads only its latest snapshot and the edits since. Older edits stay on disk, for clients that come back from further behind. A room holds at most 200 files.
 
-**4. Client.** In two steps:
-- **4a. Editor package.** Visible rows only, colours, line numbers, cursor, selection, scrolling, clipboard. Before building it, try what phase 0 did not: clipboard access, drag selection, and waking the window when network data arrives (`Window.watch_fd` looks right). *Done when* it has its own tests, README and a small example app that runs without NoteFlow.
+**4. Client. Built, in two steps:**
+- **4a. Editor package. Done.** Visible rows only, colours, line numbers, cursor, selection, scrolling, clipboard. Before building it, try what phase 0 did not: clipboard access, drag selection, and waking the window when network data arrives (`Window.watch_fd` looks right). *Done when* it has its own tests, README and a small example app that runs without NoteFlow.
   The interface is in `src/editor/editor.blood`. Built at the same time: text and commands (`editor.blood`), colours (`highlight.blood`), and drawing, mouse, clipboard and the example app (`view.blood`, `example/`). Undo lives in `core` (`src/core/history.blood`, done; EDIT-6 passes there), so the editor only reports that the user asked for it.
-- **4b. The app.** Screens to create and join a room, files, editor, chat, status. *Done when* the remaining requirements pass headlessly and two real windows can edit one file.
+- **4b. The app. Done.** `src/app/`, on top of `src/client/` (the connection and its thread). Screens to create and join a room, files, editor, chat, status. *Done when* the remaining requirements pass headlessly and two real windows can edit one file.
 
-**5. Finish.** Load test, large files, packaging and deployment. Deployment means a reverse proxy for `wss://` with the server run as `--behind-proxy`, which has only been tested without a real proxy.
+**5. Finish. Started.** Load test, large files, packaging and deployment.
+
+To run the app, in `src/`: `BLOOD_CC=$HOME/.local/wgpu-native/bin/wgpu-clang blood build app/main.blood -o ../build/noteflow`, then `build/noteflow`. The server must be running.
+
+Done so far:
+- `wss://` worked by hand through a real Caddy proxy with the server on `--behind-proxy`. A client that does not trust the certificate is refused. There is no automatic test for this.
+- The load tool is `src/client/load/`. With 50 people in 5 rooms making 249 edits a second, half were saved within 2 ms and the slowest took 5 ms.
+
+Still to do:
+- Load with 200 people, and with a 5 MB file.
+- Measure typing lag in the joined app with large files. Before the editor's parts were joined, one 5 MB line lagged 337 ms with the cursor at its end.
+- Run all tests of all packages together, and break `client/link.blood` and `client/worker.blood` on purpose.
+- Packaging, and instructions for running the server behind a proxy.
+
+Known limits: Chinese, Japanese and emoji show as boxes without the fonts for them, and screen readers have not been tried.
 
 ## Decisions
 
