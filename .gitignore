@@ -1,1 +1,41 @@
+# Old app, kept locally for reference only
 NoteFlow/
+
+# Build output: build with `-o build/NAME`
+build/
+*.o
+*.a
+*.so
+
+# Blood's local data
+.blood/
+.blood-db/
+
+# Secrets and local settings
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.claude/settings.local.json
+
+# Server data (SQLite)
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+
+# Logs, profiles and crash dumps
+*.log
+perf.data*
+core.[0-9]*
+
+# Python, editors and OS
+__pycache__/
+.vscode/
+.idea/
+*.swp
+.DS_Store
+*:Zone.Identifier
