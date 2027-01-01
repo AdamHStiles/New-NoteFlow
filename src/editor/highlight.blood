@@ -8,17 +8,163 @@ pub struct Span {
     pub tone: syntax.Tone
 }
 
-struct Highlighter { language: syntax.Lang }
+/// A longer line is left plain and not lexed, so minified files cannot freeze the editor. The
+/// next line carries on as if it were not there.
+const MAX_LINE: u64 = 10000
+
+/// The lines from `from` up to `to`.
+@derive(Copy)
+priv struct Lines { from: u64, to: u64 }
+
+struct Highlighter {
+    /// The lexer as it was at the start of each line: `head`, then `tail` backwards. The split
+    /// follows the edits, so that adding a line moves little. `head` is never empty.
+    head: Vec<syntax.Lexer>
+    tail: Vec<syntax.Lexer>
+    /// Lines that may not lead to the state stored for the line after them. In order and apart.
+    dirty: Vec<Lines>
+    /// How many lines `reach` has lexed, for tests.
+    lexed: u64 = 0
+}
 
 /// `file_name` chooses the language. Unknown kinds of file are plain.
-fn Highlighter.new(file_name: str) -> Highlighter { Highlighter { language: syntax.lang_from_name(file_name) } }
+fn Highlighter.new(file_name: str) -> Highlighter {
+    Highlighter { head: [syntax.start(language_of(file_name))], tail: [], dirty: [] }
+}
+
+/// A name that `syntax.start` accepts. It takes language names and extensions, not file names.
+priv fn language_of(file_name: str) -> str {
+    let name = ""
+    for part in file_name.split("/") { name = std.text.ascii_lower_str(part) }
+    match name {
+        "makefile" | "gnumakefile" | "dockerfile" | "containerfile" | ".bashrc" | ".bash_profile" |
+        ".bash_aliases" | ".bash_logout" | ".profile" | ".zshrc" | ".zshenv" | ".zprofile" => return "sh",
+        "gemfile" | "rakefile" => return "generic",
+        _ => (),
+    }
+    if name.starts_with("dockerfile.") { return "sh" }
+    let parts = name.split(".")
+    // No dot, or only the one that hides the file: there is no extension.
+    if parts.len() < 2 || parts.len() == 2 && parts[0].is_empty() { return "" }
+    let extension = parts[parts.len() - 1].clone()
+    match extension {
+        "java" | "cs" | "hh" => "c",
+        "go" | "rb" => "generic",
+        "mk" => "sh",
+        // The JSON lexer has no comments, which these allow.
+        "jsonc" | "json5" => "js",
+        "pyw" | "pyi" => "py",
+        _ => move extension,
+    }
+}
+
+priv fn Highlighter.count(h: Highlighter) -> u64 { h.head.len() + h.tail.len() }
+
+fn Highlighter.state(h: Highlighter, line: u64) -> syntax.Lexer requires line < h.count() {
+    if line < h.head.len() { h.head[line] } else { h.tail[h.count() - 1 - line] }
+}
+
+/// The last line whose stored state is sure to be right, as are all those before it.
+fn Highlighter.frontier(h: Highlighter) -> u64 {
+    let last = h.count() - 1
+    if h.dirty.is_empty() { last } else { std.num.min(h.dirty[0].from, last) }
+}
 
 /// Line `first` changed, the `removed` lines after it are gone, and `added` new ones follow it.
-fn Highlighter.changed(mut h: Highlighter, first: u64, removed: u64, added: u64) {}
+fn Highlighter.changed(mut h: Highlighter, first: u64, removed: u64, added: u64) {
+    // Where the unchanged lines start again, before and after.
+    let old_end = first + removed + 1
+    let new_end = first + added + 1
+    if removed != added && first < h.count() { h.shift(first, removed, added) }
+
+    let changed = Lines { from: first, to: new_end }
+    let dirty: Vec<Lines> = []
+    for r in h.dirty {
+        if r.to < first {
+            dirty.push(r)
+        } else if r.from <= old_end {
+            changed.from = std.num.min(changed.from, r.from)
+            if r.to > old_end { changed.to = std.num.max(changed.to, r.to - old_end + new_end) }
+        }
+    }
+    dirty.push(changed)
+    for r in h.dirty {
+        if r.from > old_end { dirty.push(Lines { from: r.from - old_end + new_end, to: r.to - old_end + new_end }) }
+    }
+    h.dirty = dirty
+}
+
+/// Moves the split so that `head` holds `n` lines.
+priv fn Highlighter.split_at(mut h: Highlighter, n: u64) requires n > 0 && n <= h.count() {
+    while h.head.len() > n { h.tail.push(h.head.pop() ?? h.head[0]) }
+    while h.head.len() < n { h.head.push(h.tail.pop() ?? h.head[0]) }
+}
+
+/// Keeps the states of the unchanged lines beside their lines. Those of new lines are stand-ins,
+/// never trusted because the line before each one is dirty.
+priv fn Highlighter.shift(mut h: Highlighter, first: u64, removed: u64, added: u64) {
+    h.split_at(first + 1)
+    if removed >= h.tail.len() {
+        h.tail.clear()
+    } else {
+        h.tail.truncate(h.tail.len() - removed)
+        for _ in 0..added { h.head.push(h.head[first]) }
+    }
+}
 
 /// Works out whatever is needed to colour the lines before `end`. `starts` is where lines start.
-fn Highlighter.reach(mut h: Highlighter, text: str, starts: Vec<u64>, end: u64) {}
+fn Highlighter.reach(mut h: Highlighter, text: str, starts: Vec<u64>, end: u64) {
+    if h.head[0].language == .Plain { return }
+    let spans: Vec<syntax.Span> = []
+    loop {
+        let line = h.frontier()
+        if line + 1 >= end { return }
+        let from = starts[line]
+        let to = starts[line + 1] - 1
+        let lexer = h.state(line)
+        if to - from <= MAX_LINE {
+            syntax.lex_line(mut lexer, text[from..to], mut spans)
+            h.lexed += 1
+        }
+        h.clean(line)
+        let next = line + 1
+        if next == h.count() {
+            h.split_at(next)
+            h.head.push(lexer)
+        } else if h.state(next) != lexer {
+            if next < h.head.len() { h.head[next] = lexer } else { h.tail[h.count() - 1 - next] = lexer }
+            h.soil(next)
+        }
+    }
+}
 
+/// `line` is the first dirty line or comes before it.
+priv fn Highlighter.clean(mut h: Highlighter, line: u64) {
+    if h.dirty.is_empty() || h.dirty[0].from != line { return }
+    h.dirty[0].from += 1
+    if h.dirty[0].from == h.dirty[0].to {
+        let _ = h.dirty.remove(0) catch { std.NotFound { .. } => return }
+    }
+}
+
+/// Marks `line`, which comes before every other dirty line or is the first of them.
+priv fn Highlighter.soil(mut h: Highlighter, line: u64) {
+    if h.dirty.is_empty() || h.dirty[0].from > line + 1 {
+        h.dirty.insert(0, Lines { from: line, to: line + 1 }) catch { std.NotFound { .. } => return }
+    } else {
+        h.dirty[0].from = std.num.min(h.dirty[0].from, line)
+    }
+}
+
+/// The colours of `line`, whose text is `text`. Plain if `reach` has not got that far.
 fn Highlighter.spans(h: Highlighter, line: u64, text: str) -> Vec<Span> {
-    if text.is_empty() { [] } else { [Span { from: 0, to: text.len(), tone: .Plain }] }
+    if text.is_empty() { return [] }
+    // The lexer still picks out punctuation in plain text, so don't ask it.
+    if h.head[0].language == .Plain || line > h.frontier() || text.len() > MAX_LINE { return [Span { from: 0, to: text.len(), tone: .Plain }] }
+    let lexer = h.state(line)
+    let runs: Vec<syntax.Span> = []
+    syntax.lex_line(mut lexer, text, mut runs)
+    let spans: Vec<Span> = []
+    for r in runs { spans.push(Span { from: r.start, to: r.end, tone: r.tone }) }
+    spans
 }
