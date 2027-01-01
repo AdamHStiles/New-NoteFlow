@@ -1,0 +1,264 @@
+namespace client
+
+test "ROOM-1 ROOM-5 CHAT-1 creating, joining, counting people and chatting" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.MemFs, Switch, sql.sqlite.Open("/data/nf.db", .{}), store.Sqlite, Flaky } {
+        let w = world()?
+        let file = w.fill(3, "hi")
+        for i in 0u64..3 {
+            assert w.status(i) == .Online && w.users[i].session.people() == 3 && w.users[i].session.room_name() == "Team"
+            assert w.users[i].shown.lookup(file) == .Some("hi")
+        }
+        assert w.users[1].session.chat("one")
+        assert w.users[2].session.chat("two")
+        w.settle()
+        w.cut(2)
+        assert !w.users[2].session.chat("lost")
+        // Chatting goes on without them, and they see it when back.
+        assert w.users[0].session.chat("three")
+        w.obey(0)
+        w.take_up(0)
+        w.serve()
+        w.take_down(0)
+        w.take_down(0)
+        assert w.users[0].session.people() == 2
+        w.settle()
+        for i in 0u64..3 {
+            let texts: Vec<str> = []
+            for m in w.users[i].session.messages() { texts.push(m.text.clone()) }
+            assert texts.len() == 3 && texts[2] == "three" && w.users[i].session.people() == 3
+        }
+        assert !w.broken
+    }
+}
+
+test "SYNC-1 a lost connection is retried, waiting longer each time" {
+    let s = Session.join("r", "password", "ann")
+    assert s.take_work() == [.Connect] && s.status() == .Joining
+    let now: u64 = 0
+    for wait in [1u64, 2, 4, 8, 15, 15] {
+        s.lost(now)
+        assert s.status() == .Offline { retry_at: now + wait * SECOND }
+        s.tick(now + wait * SECOND - 1)
+        assert s.take_work() == []
+        now += wait * SECOND
+        s.tick(now)
+        assert s.take_work() == [.Connect] && s.status() == .Joining
+        s.tick(now + 100 * SECOND)
+        assert s.take_work() == []
+    }
+}
+
+test "SYNC-1 being told to wait is not the end, but a wrong password is" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.MemFs, Switch, sql.sqlite.Open("/data/nf.db", .{}), store.Sqlite, Flaky } {
+        let w = world()?
+        let _ = w.fill(1, "")
+        let room = w.users[0].session.room().to_owned()
+        let eve = w.add(Session.join(room, "wrong password", "eve"))
+        w.settle()
+        assert w.status(eve) == .Refused { why: .WrongRoomOrPassword } && w.users[eve].conn.is_none()
+        w.settle()
+        assert w.status(eve) == .Refused { why: .WrongRoomOrPassword }
+
+        let s = Session.join(room, "password", "bob")
+        let _ = s.take_work()
+        s.connected()
+        assert s.take_work().len() == 1
+        s.heard(std.json.encode(core.Notice.Refused { why: .TryLater { seconds: 3 } }), 0)
+        s.tick(3 * SECOND - 1)
+        assert s.take_work() == [] && s.status() == .Joining
+        s.tick(3 * SECOND)
+        assert s.take_work().len() == 1
+        // If the connection goes meanwhile, nothing is sent on it.
+        s.heard(std.json.encode(core.Notice.Refused { why: .TryLater { seconds: 3 } }), 0)
+        s.lost(SECOND)
+        s.tick(2 * SECOND)
+        assert s.take_work() == [.Connect]
+        s.tick(9 * SECOND)
+        assert s.take_work() == []
+    }
+}
+
+test "EDIT-2 EDIT-6 SYNC-2 typing and undo work offline and arrive once back" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.MemFs, Switch, sql.sqlite.Open("/data/nf.db", .{}), store.Sqlite, Flaky } {
+        let w = world()?
+        let file = w.fill(2, "base")
+        w.cut(0)
+        assert w.type(0, file, replace("base", 4, 0, "!")?) && w.type(0, file, replace("base!", 0, 0, "pasted ")?)
+        assert !w.users[0].session.is_saved()
+        assert w.type(1, file, replace("base", 0, 1, "The B")?)
+        w.undo(0, file, true)
+        assert w.users[0].shown.lookup(file) == .Some("base!")
+        w.settle()
+        for i in 0u64..2 { assert w.users[i].shown.lookup(file) == .Some("The Base!") && w.users[i].session.is_saved() }
+        // Undo still works after coming back, and takes back only one's own.
+        w.undo(0, file, true)
+        w.undo(0, file, true)
+        w.settle()
+        assert w.users[1].shown.lookup(file) == .Some("The Base")
+        w.undo(0, file, false)
+        w.settle()
+        assert w.users[1].shown.lookup(file) == .Some("The Base!") && !w.broken
+    }
+}
+
+test "FILE-1 edits that do not fit are not made, and lost ones are reported" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.MemFs, Switch, sql.sqlite.Open("/data/nf.db", .{}), store.Sqlite, Flaky } {
+        let w = world()?
+        let file = w.fill(2, "a".repeat(core.MAX_FILE))
+        let full = core.Edit.unchanged(core.MAX_FILE)
+        assert !w.type(0, file, core.Edit.new(full.len_after(), [core.Splice { at: 0, delete: 0, insert: "x" }])?)
+        assert !w.type(0, file, core.Edit.unchanged(3)) && !w.type(0, 99, core.Edit.unchanged(0))
+        // Two people swap a letter for two at once, in a file with room for only one of them.
+        assert w.type(0, file, core.Edit.new(core.MAX_FILE, [core.Splice { at: 0, delete: 1, insert: "" }])?)
+        w.settle()
+        for i in 0u64..2 { assert w.type(i, file, core.Edit.new(core.MAX_FILE - 1, [core.Splice { at: 0, delete: 0, insert: "x" }])?) }
+        w.settle()
+        assert w.users[0].lost + w.users[1].lost == 1
+        assert w.users[0].shown.lookup(file) == w.users[1].shown.lookup(file) && !w.broken
+        assert w.users[0].session.add_file("a.txt", "")
+        w.settle()
+        assert w.users[0].problems == [.FileNameTaken]
+    }
+}
+
+test "a message that makes no sense ends the connection, not the app" {
+    let s = Session.join("r", "password", "ann")
+    s.connected()
+    let _ = s.take_work()
+    s.heard("nonsense", 0)
+    assert s.take_work() == [.Disconnect]
+    for n in [core.Notice.FileResumed { file: 1 }, .FileOpened { file: 1, client: 1, rev: 0, text: "" },
+        .Edited { file: 1, edit: core.Accepted { rev: 9, client: 0, seq: 0, edit: core.Edit.unchanged(0) } }, .Refused { why: .OutOfSync { file: 1 } }] {
+        s.heard(std.json.encode(n), 0)
+        assert s.take_work() == [] && s.take_news() == []
+    }
+}
+
+priv fn random_text(mut t: std.Tape, max: u64) -> str {
+    let out = ""
+    for _ in 0..t.pick(max + 1) { out.push(["a", "b", "\n", "é", "漢", "🦀"][t.pick(6)]) }
+    out
+}
+
+priv fn random_edit(mut t: std.Tape, text: str) -> core.Edit fails { core.InvalidEdit } {
+    let at = text.floor_char_boundary(t.pick(text.len() + 1))
+    let end = std.num.max(at, text.floor_char_boundary(std.num.min(text.len(), at + t.pick(6))))
+    replace(text, at, end - at, random_text(mut t, 3))?
+}
+
+priv fn play(mut t: std.Tape, mut seen: verify.ReachTracker) -> bool
+    needs { store.Store, std.sys.Random, Fault } fails { std.os.Errno, core.InvalidEdit, store.Error } {
+    Fault.set(0)
+    let w = world()?
+    let count = t.uint_span(2, 4)
+    let file = w.fill(count, random_text(mut t, 6))
+    for _ in 0..t.pick(80) {
+        let i = t.pick(count)
+        match t.pick(14) {
+            0 | 1 | 2 => if w.users[i].shown.lookup(file) is .Some(text) {
+                let _ = seen.sometimes("typed while away", !(w.status(i) is .Online))
+                let _ = w.type(i, file, random_edit(mut t, text)?)
+            },
+            3 => w.undo(i, file, true),
+            4 => w.undo(i, file, false),
+            5 | 6 => w.take_up(i),
+            7 | 8 | 9 => w.take_down(i),
+            10 | 11 => {
+                Fault.set(if t.pick(6) == 0 { t.uint_span(1, 3) } else { 0 })
+                w.serve()
+                Fault.set(0)
+            },
+            12 => {
+                let _ = seen.sometimes("lost the connection with edits unsaved", w.users[i].conn.is_some() && !w.users[i].session.is_saved())
+                let _ = seen.sometimes("lost the connection while joining", w.users[i].conn.is_some() && w.status(i) is .Joining)
+                w.cut(i)
+            },
+            _ => {
+                w.now += t.pick(4) * SECOND
+                for k in 0..count {
+                    w.users[k].session.tick(w.now)
+                    w.obey(k)
+                }
+            },
+        }
+        // The window always shows what the session has.
+        for u in w.users { if u.session.text(file) != u.shown.lookup(file) { return false } }
+        if w.broken { return false }
+    }
+    w.settle()
+    let saved = store.Store.load_file(w.users[0].session.room().to_owned(), file, store.LATEST)?
+    for u in w.users {
+        if !(u.session.status() is .Online) || !u.session.is_saved() || u.lost > 0 || !u.problems.is_empty() { return false }
+        if u.shown.lookup(file) != .Some(saved.text().to_owned()) || u.session.people() != count { return false }
+    }
+    !w.broken
+}
+
+test "EDIT-1 SYNC-1 SYNC-2 random sessions end online, saved and in agreement" {
+    let seen = verify.ReachTracker.new()
+    for name in ["typed while away", "lost the connection with edits unsaved", "lost the connection while joining"] { seen.expect(.Sometimes, name) }
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.MemFs, Switch, sql.sqlite.Open("/data/nf.db", .{}), store.Sqlite, Flaky } {
+        verify.property(seed: 51, trials: 200) { mut t => play(mut t, mut seen) ?? false }
+    }
+    seen.assert_all()
+}
+
+fn Session.told(mut s: Session, n: core.Notice) { s.heard(std.json.encode(n), 0) }
+
+fn message(id: u64) -> core.Message { core.Message { id, sender: "ann", text: "text", at_ms: 0 } }
+
+/// Online, with file 1 open and holding "abc".
+fn online() -> Session {
+    let s = Session.join("r", "password", "ann")
+    s.connected()
+    s.told(.Joined { name: "Team", people: 1, files: [core.FileInfo { id: 1, name: "a" }], messages: [message(1), message(2)] })
+    s.open(1)
+    s.told(.FileOpened { file: 1, client: 5, rev: 3, text: "abc" })
+    let _ = s.take_work()
+    let _ = s.take_news()
+    s
+}
+
+test "SYNC-1 being online starts the waiting afresh, and older chat is kept" {
+    let s = online()
+    s.lost(0)
+    s.lost(0)
+    assert s.status() == .Offline { retry_at: 2 * SECOND }
+    s.connected()
+    s.told(.Joined { name: "Team", people: 1, files: [], messages: [message(2), message(3)] })
+    s.lost(0)
+    assert s.status() == .Offline { retry_at: SECOND }
+    let ids: Vec<u64> = []
+    for m in s.messages() { ids.push(m.id) }
+    assert ids == [1, 2, 3]
+}
+
+test "SYNC-2 a file that no longer fits is fetched once, and what that loses is reported" {
+    let s = online()
+    let ahead: core.Notice = .Edited { file: 1, edit: core.Accepted { rev: 9, client: 0, seq: 0, edit: core.Edit.unchanged(3) } }
+    s.told(ahead)
+    assert s.take_work() == [.Send { text: std.json.encode(core.Request.OpenFile { file: 1 }) }]
+    // Nothing more is asked or sent until it arrives, and the old text can still be typed in.
+    s.told(ahead)
+    s.told(.Refused { why: .OutOfSync { file: 1 } })
+    s.told(.Edited { file: 1, edit: core.Accepted { rev: 4, client: 0, seq: 0, edit: replace("abc", 0, 3, "")? } })
+    assert s.edit(1, replace("abc", 3, 0, "d")?) && s.text(1) == .Some("abcd")
+    assert s.take_work() == [] && s.take_news() == []
+    s.told(.FileOpened { file: 1, client: 6, rev: 9, text: "new" })
+    assert s.take_news() == [.EditsLost { file: 1 }, .FileReady { file: 1 }] && s.text(1) == .Some("new")
+    // Nothing typed, nothing lost.
+    s.told(.Refused { why: .OutOfSync { file: 1 } })
+    s.told(.FileOpened { file: 1, client: 7, rev: 9, text: "new" })
+    assert s.take_news() == [.FileReady { file: 1 }]
+}
+
+test "SYNC-2 typing waits for the file to be resumed" {
+    let s = online()
+    s.lost(0)
+    s.connected()
+    s.told(.Joined { name: "Team", people: 1, files: [], messages: [] })
+    let _ = s.take_work()
+    assert s.edit(1, replace("abc", 3, 0, "d")?) && s.take_work() == []
+    s.told(.FileResumed { file: 1 })
+    assert s.take_work().len() == 1
+}

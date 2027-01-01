@@ -1,0 +1,177 @@
+/// Several people's sessions against the real hub and store, with connections that drop at any
+/// moment, messages lost with them, and saves that fail.
+namespace client
+
+struct User {
+    session: Session,
+    /// The server's number for the connection, if there is one.
+    conn: Option<u64>,
+    /// On their way to the server, and from it.
+    up: Vec<str>,
+    down: Vec<str>,
+    /// What a window would show, kept up to date only from `News`.
+    shown: Map<u64, str>,
+    problems: Vec<core.Refusal>,
+    lost: u64,
+}
+
+struct World { hub: server.Hub, users: Vec<User>, next_conn: u64, now: u64, broken: bool }
+
+service Fault {
+    fn set(mode: u64);
+    fn mode() -> u64;
+}
+
+layer Switch: Fault {
+    let at: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn set(mode: u64) { at.store(mode, .SeqCst) }
+    fn mode() -> u64 { at.load(.SeqCst) }
+}
+
+/// 1: saving fails. 2: it says so although it worked.
+layer Flaky: store.Store needs { store.Store, Fault } {
+    fn save_edits(edits: Vec<store.FileEdit>) -> () fails { store.Error } {
+        if Fault.mode() != 1 { store.Store.save_edits(edits)? }
+        if Fault.mode() != 0 { fail .Database { detail: "on purpose" } }
+    }
+    ..
+}
+
+fn world() -> World needs { std.sys.Random } fails { std.os.Errno } {
+    World { hub: server.Hub.new()?, users: [], next_conn: 1, now: 0, broken: false }
+}
+
+fn World.add(mut w: World, move session: Session) -> u64 {
+    w.users.push(User { session: move session, conn: .None, up: [], down: [], shown: Map.new(), problems: [], lost: 0 })
+    w.users.len() - 1
+}
+
+/// Does what a session asked for, and shows its news.
+fn World.obey(mut w: World, i: u64) needs { store.Store } {
+    for d in w.users[i].session.take_work() {
+        match d {
+            .Connect => {
+                if w.users[i].conn.is_some() { w.broken = true }
+                w.users[i].conn = .Some(w.next_conn)
+                w.hub.opened(w.next_conn, "10.0.0.$i")
+                w.next_conn += 1
+                w.users[i].session.connected()
+                w.obey(i)
+            },
+            .Send { text } => if w.users[i].conn.is_some() { w.users[i].up.push(text.clone()) } else { w.broken = true },
+            .Disconnect => w.cut(i),
+        }
+    }
+    for n in w.users[i].session.take_news() {
+        match n {
+            .FileReady { file } => w.users[i].shown.insert(file, w.users[i].session.text(file) ?? "nothing"),
+            .Edited { file, edit } => w.show(i, file, edit),
+            .EditsLost { .. } => w.users[i].lost += 1,
+            .Problem { why } => w.users[i].problems.push(why),
+        }
+    }
+}
+
+fn World.show(mut w: World, i: u64, file: u64, edit: core.Edit) {
+    let next: Option<str> = try edit.apply(w.users[i].shown.lookup(file) ?? "nothing")
+    if next is .Some(t) { w.users[i].shown.insert(file, t.clone()) } else { w.broken = true }
+}
+
+fn World.cut(mut w: World, i: u64) needs { store.Store } {
+    let .Some(conn) = w.users[i].conn else { return }
+    w.hub.closed(conn)
+    w.users[i].conn = .None
+    w.users[i].up = []
+    w.users[i].down = []
+    w.users[i].session.lost(w.now)
+    w.obey(i)
+}
+
+/// The server takes in one message from a user, without answering yet.
+fn World.take_up(mut w: World, i: u64) needs { store.Store, std.sys.Random } {
+    if w.users[i].up.is_empty() { return }
+    let text = w.users[i].up.remove(0) ?? return
+    w.hub.heard(w.users[i].conn ?? 0, text, server.Now { mono_ns: w.now, wall_ms: 7 })
+}
+
+fn World.take_down(mut w: World, i: u64) needs { store.Store } {
+    if w.users[i].down.is_empty() { return }
+    w.users[i].session.heard(w.users[i].down.remove(0) ?? return, w.now)
+    w.obey(i)
+}
+
+fn World.serve(mut w: World) needs { store.Store, std.sys.Random } {
+    loop {
+        let outs = w.hub.flush()
+        if outs.is_empty() { return }
+        for o in outs {
+            match o {
+                .Send { conn, text } => for i in 0..w.users.len() {
+                    if w.users[i].conn == .Some(conn) { w.users[i].down.push(text.clone()) }
+                },
+                .Disconnect { conn } => for i in 0..w.users.len() { if w.users[i].conn == .Some(conn) { w.cut(i) } },
+                .Trust { .. } => {},
+                .Work { job } => {
+                    let hash = "hash of ${job.password.expose()}"
+                    let answer: server.Answer = match job.kind {
+                        .Hash => .Hashed { hash },
+                        .Check { stored } => .Checked { right: stored == .Some(hash) },
+                    }
+                    w.hub.answer(job.conn, answer)
+                },
+            }
+        }
+    }
+}
+
+/// Lets time pass until nothing more happens.
+fn World.settle(mut w: World) needs { store.Store, std.sys.Random } {
+    let quiet: u64 = 0
+    while quiet < 20 && !w.broken {
+        quiet += 1
+        w.now += SECOND
+        for i in 0..w.users.len() {
+            w.users[i].session.tick(w.now)
+            w.obey(i)
+            while !w.users[i].up.is_empty() { w.take_up(i); quiet = 0 }
+        }
+        w.serve()
+        for i in 0..w.users.len() { while !w.users[i].down.is_empty() { w.take_down(i); quiet = 0 } }
+    }
+}
+
+/// The person types. Returns whether the session took it.
+fn World.type(mut w: World, i: u64, file: u64, edit: core.Edit) -> bool needs { store.Store } {
+    if !w.users[i].session.edit(file, edit) { return false }
+    w.show(i, file, edit)
+    w.obey(i)
+    true
+}
+
+fn World.undo(mut w: World, i: u64, file: u64, back: bool) needs { store.Store } {
+    let edit = if back { w.users[i].session.undo(file) } else { w.users[i].session.redo(file) }
+    if edit is .Some(e) { w.show(i, file, e) }
+    w.obey(i)
+}
+
+fn World.status(w: World, i: u64) -> Status { w.users[i].session.status() }
+
+fn replace(text: str, at: u64, delete: u64, insert: str) -> core.Edit fails { core.InvalidEdit } {
+    core.Edit.new(text.len(), [core.Splice { at, delete, insert: insert.clone() }])?
+}
+
+/// A room with `count` people in it who all have one file open. Returns the file.
+fn World.fill(mut w: World, count: u64, text: str) -> u64 needs { store.Store, std.sys.Random } {
+    let _ = w.add(Session.create("Team", "password", "p0"))
+    w.settle()
+    let room = w.users[0].session.room().to_owned()
+    for i in 1..count { let _ = w.add(Session.join(room, "password", "p$i")) }
+    w.settle()
+    let _ = w.users[0].session.add_file("a.txt", text)
+    w.settle()
+    if w.users[0].session.files().is_empty() { assert false }
+    let file = w.users[0].session.files()[0].id
+    for i in 0..count { w.users[i].session.open(file) }
+    w.settle()
+    file
+}

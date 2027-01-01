@@ -1,0 +1,357 @@
+/// One person in one room: what they see, and what has to be said to the server. It copes with
+/// losing the connection at any moment. No I/O and no clock: times are passed in, in nanoseconds.
+namespace client
+
+/// For the connection to do, in order.
+@derive(Eq)
+pub enum Do {
+    Connect
+    Send { text: str }
+    Disconnect
+}
+
+@derive(Copy, Eq, Show)
+pub enum Status {
+    /// Trying again at this time.
+    Offline { retry_at: u64 }
+    /// Connecting, or waiting to be let in.
+    Joining
+    Online
+    /// Not trying any more.
+    Refused { why: core.Refusal }
+}
+
+/// What the window has to react to, in order. Everything else it can read at any time.
+@derive(Eq, Show)
+pub enum News {
+    /// The file has just arrived, or had to be fetched again. Show `text(file)` from scratch.
+    FileReady { file: u64 }
+    /// Fetching the file again lost something typed here that the server could not take.
+    EditsLost { file: u64 }
+    /// Someone else changed the text shown.
+    Edited { file: u64, edit: core.Edit }
+    Problem { why: core.Refusal }
+}
+
+priv enum Goal { Create { room_name: str }, Join }
+
+@derive(Copy)
+priv enum Stage { Opening, Resuming, Live }
+
+priv struct Open {
+    /// None until the file first arrives.
+    copy: Option<core.Replica>
+    history: core.History
+    stage: Stage
+    client: u64
+}
+
+pub struct Session {
+    priv goal: Goal
+    priv room: str
+    priv password: std.Redacted<str>
+    priv name: str
+    priv status: Status
+    /// Connections lost since last being online.
+    priv failures: u64
+    /// Set while the server has asked us to wait before asking again.
+    priv ask_at: Option<u64>
+    priv room_name: str
+    priv people: u64
+    priv files: Vec<core.FileInfo>
+    priv messages: Vec<core.Message>
+    priv open: Map<u64, Open>
+    priv out: Vec<Do>
+    priv news: Vec<News>
+}
+
+priv const SECOND: u64 = 1_000_000_000
+priv const LONGEST_WAIT: u64 = 15
+
+/// Joins the room with this ID.
+pub fn Session.join(room: str, password: str, name: str) -> Session { start(.Join, room, password, name) }
+
+/// Creates a room, then joins it.
+pub fn Session.create(room_name: str, password: str, name: str) -> Session {
+    start(.Create { room_name: room_name.clone() }, "", password, name)
+}
+
+priv fn start(move goal: Goal, room: str, password: str, name: str) -> Session {
+    Session {
+        goal: move goal, room: room.clone(), password: std.Redacted.new(password.clone()), name: name.clone(),
+        status: .Joining, failures: 0, ask_at: .None, room_name: "", people: 0,
+        files: [], messages: [], open: Map.new(), out: [.Connect], news: [],
+    }
+}
+
+pub fn Session.status(s: Session) -> Status { s.status }
+/// The ID of the room. Empty until a new room has been created.
+pub fn Session.room(s: Session) -> view str from { s } { s.room }
+pub fn Session.room_name(s: Session) -> view str from { s } { s.room_name }
+pub fn Session.people(s: Session) -> u64 { s.people }
+pub fn Session.files(s: Session) -> view Vec<core.FileInfo> from { s } { s.files }
+pub fn Session.messages(s: Session) -> view Vec<core.Message> from { s } { s.messages }
+
+/// The text of an open file. `.None` if it is not open or has not arrived.
+pub fn Session.text(s: Session, file: u64) -> Option<str> {
+    let .Some(o) = s.open.get_view(file) else { return .None }
+    match o.copy { .Some(c) => .Some(c.text().to_owned()), .None => .None }
+}
+
+/// Whether everything typed into the open files has reached the server.
+pub fn Session.is_saved(s: Session) -> bool {
+    for o in s.open.values_view() { if o.copy is .Some(c) && !c.is_saved() { return false } }
+    true
+}
+
+/// What to do on the connection. Call it after anything else here.
+pub fn Session.take_work(mut s: Session) -> Vec<Do> { std.mem.replace(mut s.out, []) }
+pub fn Session.take_news(mut s: Session) -> Vec<News> { std.mem.replace(mut s.news, []) }
+
+// From the connection.
+
+pub fn Session.connected(mut s: Session) {
+    s.ask()
+}
+
+/// The connection is gone, or could not be made.
+pub fn Session.lost(mut s: Session, now: u64) {
+    s.ask_at = .None
+    if s.status is .Refused { .. } { return }
+    let wait = std.num.min(1u64 << std.num.min(s.failures, 10), LONGEST_WAIT)
+    s.failures += 1
+    s.status = .Offline { retry_at: now + wait * SECOND }
+}
+
+/// Call now and then, at least once a second while not online.
+pub fn Session.tick(mut s: Session, now: u64) {
+    if s.status is .Offline { retry_at } && now >= retry_at {
+        s.status = .Joining
+        s.out.push(.Connect)
+    }
+    if s.ask_at is .Some(at) && now >= at { s.ask() }
+}
+
+pub fn Session.heard(mut s: Session, text: str, now: u64) {
+    let notice: Option<core.Notice> = try std.json.decode<core.Notice>(text)
+    let .Some(n) = notice else { s.out.push(.Disconnect); return }
+    match n {
+        .RoomCreated { room } => {
+            s.goal = .Join
+            s.room = room.clone()
+            s.ask()
+        },
+        .Joined { name, people, files, messages } => s.joined(name, people, files, messages),
+        .People { count } => s.people = count,
+        .Chatted { message } => s.messages.push(message.clone()),
+        .FileAdded { file } => s.files.push(file.clone()),
+        .FileOpened { file, client, rev, text: content } => s.opened(file, client, rev, content),
+        .FileResumed { file } => {
+            let edit: Option<core.Submission> = .None
+            let _ = s.open.modify(file) { mut o =>
+                if o.stage is .Resuming {
+                    o.stage = .Live
+                    edit = if o.copy is .Some(c) { c.unconfirmed() } else { Option<core.Submission>.None }
+                }
+            }
+            s.submit(file, edit)
+        },
+        .Edited { file, edit } => s.edited(file, edit),
+        .Refused { why } => s.refused(why, now),
+    }
+}
+
+// From the person.
+
+/// Fetches a file, now or once online. `News.FileReady` follows.
+pub fn Session.open(mut s: Session, file: u64) {
+    if s.open.contains(file) { return }
+    s.open.insert(file, Open { copy: .None, history: core.History.new(), stage: .Opening, client: 0 })
+    if s.status is .Online { s.send(.OpenFile { file }) }
+}
+
+/// Anything typed that has not reached the server is lost.
+pub fn Session.close(mut s: Session, file: u64) {
+    if s.open.remove(file).is_some() && s.status is .Online { s.send(.CloseFile { file }) }
+}
+
+/// Call with each change the person makes. `false` if it cannot be made, because the file is
+/// not here or would grow too big. Then nothing has changed.
+pub fn Session.edit(mut s: Session, file: u64, edit: core.Edit) -> bool { s.change(file, edit, true) }
+
+/// Takes back the person's own latest edit. Returns what to show.
+pub fn Session.undo(mut s: Session, file: u64) -> Option<core.Edit> { s.from_history(file, true) }
+pub fn Session.redo(mut s: Session, file: u64) -> Option<core.Edit> { s.from_history(file, false) }
+
+/// `false` when offline, as a message sent twice would appear twice.
+pub fn Session.chat(mut s: Session, text: str) -> bool {
+    if !(s.status is .Online) { return false }
+    s.send(.Chat { text: text.clone() })
+    true
+}
+
+/// `false` when offline.
+pub fn Session.add_file(mut s: Session, name: str, text: str) -> bool {
+    if !(s.status is .Online) { return false }
+    s.send(.AddFile { name: name.clone(), text: text.clone() })
+    true
+}
+
+priv fn Session.send(mut s: Session, r: core.Request) { s.out.push(.Send { text: std.json.encode(r) }) }
+
+/// Asks for the room, or to be let into it.
+priv fn Session.ask(mut s: Session) {
+    s.ask_at = .None
+    s.status = .Joining
+    let password = s.password.expose().to_owned()
+    match s.goal {
+        .Create { room_name } => s.send(.CreateRoom { protocol: core.PROTOCOL, name: room_name.clone(), password }),
+        .Join => s.send(.JoinRoom { protocol: core.PROTOCOL, room: s.room.clone(), password, name: s.name.clone() }),
+    }
+}
+
+priv fn Session.joined(mut s: Session, name: str, people: u64, files: Vec<core.FileInfo>, messages: Vec<core.Message>) {
+    s.status = .Online
+    s.failures = 0
+    s.room_name = name.clone()
+    s.people = people
+    s.files = files.clone()
+    // The server sends only the latest messages. Keep the older ones we have.
+    if messages.is_empty() { s.messages = [] } else {
+        let first = messages[0].id
+        s.messages = s.messages.filter { m => m.id < first }
+        for m in messages { s.messages.push(m.clone()) }
+    }
+    for file in s.open.keys() { s.fetch(file) }
+}
+
+/// Opens a file again after a new connection, keeping our copy if there is one.
+priv fn Session.fetch(mut s: Session, file: u64) {
+    let request: core.Request = .OpenFile { file }
+    let _ = s.open.modify(file) { mut o =>
+        o.stage = .Opening
+        if o.copy is .Some(c) {
+            o.stage = .Resuming
+            request = .ResumeFile { file, client: o.client, rev: c.rev() }
+        }
+    }
+    s.send(request)
+}
+
+/// Gives up our copy of a file for the server's. Until that arrives the old one stays in view.
+priv fn Session.reload(mut s: Session, file: u64) {
+    let asked = true
+    let _ = s.open.modify(file) { mut o =>
+        asked = o.stage is .Opening
+        o.stage = .Opening
+    }
+    if !asked { s.send(.OpenFile { file }) }
+}
+
+priv fn Session.opened(mut s: Session, file: u64, client: u64, rev: u64, text: str) {
+    let ready = false
+    let lost = false
+    let _ = s.open.modify(file) { mut o =>
+        if o.stage is .Opening {
+            if o.copy is .Some(c) { lost = !c.is_saved() }
+            o.copy = .Some(core.Replica.new(client, rev, text.clone()))
+            o.history = core.History.new()
+            o.client = client
+            o.stage = .Live
+            ready = true
+        }
+    }
+    if lost { s.news.push(.EditsLost { file }) }
+    if ready { s.news.push(.FileReady { file }) }
+}
+
+priv fn Session.edited(mut s: Session, file: u64, a: core.Accepted) {
+    let got: Option<core.Received> = .None
+    let live = false
+    let _ = s.open.modify(file) { mut o =>
+        // Before the file has arrived or been resumed, these belong to an older request.
+        if o.stage is .Live && o.copy is .Some(_) {
+            live = true
+            got = receive(mut o, a)
+        }
+    }
+    if !live { return }
+    let .Some(g) = got else { s.reload(file); return }
+    if !g.show.is_unchanged() { s.news.push(.Edited { file, edit: g.show.clone() }) }
+    s.submit(file, g.send)
+}
+
+/// `.None` if it does not fit our copy.
+priv fn receive(mut o: Open, a: core.Accepted) -> Option<core.Received> {
+    let .Some(c) = o.copy.take() else { return .None }
+    let got: Option<core.Received> = try c.receive(a)
+    o.copy = .Some(c)
+    if got is .Some(g) {
+        let kept: Option<()> = try o.history.others_did(g.show)
+        if kept.is_none() { o.history = core.History.new() }
+    }
+    got
+}
+
+priv fn Session.submit(mut s: Session, file: u64, edit: Option<core.Submission>) {
+    if edit is .Some(e) { s.send(.Submit { file, edit: e.clone() }) }
+}
+
+priv fn Session.change(mut s: Session, file: u64, edit: core.Edit, new: bool) -> bool {
+    let done = false
+    let send: Option<core.Submission> = .None
+    let _ = s.open.modify(file) { mut o =>
+        if o.copy.take() is .Some(c) {
+            let before = c.text().to_owned()
+            if edit.len_after() <= core.MAX_FILE || edit.len_after() <= before.len() {
+                let sent: Option<Option<core.Submission>> = try c.edit(edit)
+                if sent is .Some(e) {
+                    done = true
+                    if new {
+                        let kept: Option<()> = try o.history.did(edit, before)
+                        if kept.is_none() { o.history = core.History.new() }
+                    }
+                    // Otherwise it goes once the file is resumed.
+                    if o.stage is .Live { send = e.clone() }
+                }
+            }
+            o.copy = .Some(c.clone())
+        }
+    }
+    if s.status is .Online { s.submit(file, send) }
+    done
+}
+
+priv fn Session.from_history(mut s: Session, file: u64, undo: bool) -> Option<core.Edit> {
+    let edit: Option<core.Edit> = .None
+    let _ = s.open.modify(file) { mut o =>
+        if o.copy is .Some(c) {
+            let text = c.text().to_owned()
+            let found: Option<Option<core.Edit>> = if undo { try o.history.undo(text) } else { try o.history.redo(text) }
+            edit = found ?? .None
+        }
+    }
+    let .Some(e) = edit else { return .None }
+    if s.change(file, e, false) { .Some(e.clone()) } else { .None }
+}
+
+priv fn Session.refused(mut s: Session, why: core.Refusal, now: u64) {
+    if why is .OutOfSync { file } {
+        s.reload(file)
+        return
+    }
+    if s.status is .Online {
+        s.news.push(.Problem { why })
+        return
+    }
+    if why is .TryLater { seconds } {
+        s.ask_at = .Some(now + seconds * SECOND)
+        return
+    }
+    if why is .ServerTrouble {
+        s.ask_at = .Some(now + LONGEST_WAIT * SECOND)
+        return
+    }
+    s.status = .Refused { why }
+    s.out.push(.Disconnect)
+}
