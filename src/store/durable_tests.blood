@@ -60,7 +60,7 @@ test "STORE-2 FULL is set again after a disk error replaces the writer" {
                     if sql.sqlite.Sqlite.pragma_i64("synchronous")? != 2 {
                         replaced += 1
                         assert first.is_err()
-                        let rev = Store.load_file("r", f)?.rev()
+                        let rev = Store.load_file("r", f, 0)?.rev()
                         Store.save_edits([to_file(f, accepted(rev, 0, "b", rev + 1, 7, rev + 1))])?
                         assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 2
                     }

@@ -162,13 +162,15 @@ fn check_agrees(r: RefStore, mut t: std.Tape) needs { Store } fails { Error } {
         assert Store.messages(id, limit)? == all.slice(all.len() - std.num.min(limit, all.len()), all.len())
     }
     for f in r.files {
-        let got = Store.load_file(f.room, f.id)?
-        let want: Option<core.Document> = try core.Document.restore(f.texts[0].clone(), 0, f.log.clone())
-        let same = match want {
-            .Some(doc) => got == doc && got.text() == f.texts[f.texts.len() - 1],
-            .None => false,
-        }
-        assert same
+        let latest: Map<u64, u64> = Map.new()
+        for a in f.log { latest.insert(a.client, a.seq) }
+        let want: Option<core.Document> = try core.Document.restore(f.texts[0].clone(), 0, 0, f.log.clone(), latest)
+        assert want == .Some(Store.load_file(f.room, f.id, 0)?)
+        let since = if t.pick(3) == 0 { LATEST } else { t.pick(f.log.len() + 1) }
+        let got = Store.load_file(f.room, f.id, since)?
+        assert got.text() == f.texts[f.log.len()] && got.rev() == f.log.len() && got.first() <= since
+        let rest: Option<Vec<core.Accepted>> = try got.since(got.first())
+        assert rest == .Some(f.log.slice(got.first(), f.log.len()))
     }
 }
 

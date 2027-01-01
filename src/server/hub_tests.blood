@@ -51,7 +51,7 @@ test "ROOM-2 nothing works without the password" {
         let _ = d.ask(3, join(other, "password", "eve"))
         assert refused(d.ask(3, .OpenFile { file }), .NoSuchFile)
         assert refused(d.ask(3, .ResumeFile { file, client: 1, rev: 0 }), .NoSuchFile)
-        assert store.Store.load_file(room, file)?.text() == "secret"
+        assert store.Store.load_file(room, file, store.LATEST)?.text() == "secret"
     }
 }
 
@@ -150,7 +150,7 @@ test "EDIT-4 bad edits are refused and clients cannot pass for each other" {
             assert refused(d.ask(2, .Submit { file, edit: core.Submission { client, seq, base, edit: edit.clone() } }), lost)
         }
         assert refused(d.ask(2, .ResumeFile { file, client: 0, rev: 0 }), lost)
-        assert d.take(1) == [] && store.Store.load_file(room, file)?.rev() == 0
+        assert d.take(1) == [] && store.Store.load_file(room, file, store.LATEST)?.rev() == 0
         // A good one reaches the other person without the author's client ID.
         let good = core.Submission { client: ann, seq: 1, base: 0, edit: insert(2, 0, "x")? }
         let accepted = core.Accepted { rev: 1, client: ann, seq: 1, edit: insert(2, 0, "x")? }
@@ -182,6 +182,28 @@ test "STORE-2 nobody hears of an edit that was not saved" {
         let _ = d.ask(4, join(room, "password", "ann"))
         assert d.ask(4, .ResumeFile { file, client: ann, rev: 0 }) == [.FileResumed { file }]
         assert d.ask(4, .Submit { file, edit }).len() == 1
-        assert store.Store.load_file(room, file)?.text() == "x"
+        assert store.Store.load_file(room, file, store.LATEST)?.text() == "x"
+    }
+}
+
+test "ROOM-3 people at one address can all join at once, but not guess faster" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.MemFs, Switch, sql.sqlite.Open("/data/nf.db", .{}), store.Sqlite, Flaky } {
+        let d = desk(0)?
+        for conn in 1u64..=9 { d.hub.opened(conn, "10.0.0.1") }
+        let room = d.create(1)
+        for conn in 1u64..=9 { d.hear(conn, join(room, "password", "p$conn")) }
+        d.run()
+        assert d.trusted.len() == 5
+        for conn in 6u64..=9 { assert d.take(conn) == [.Refused { why: .TryLater { seconds: 1 } }] }
+        for conn in 6u64..=9 { let _ = d.ask(conn, join(room, "password", "p$conn")) }
+        assert d.trusted.len() == 9
+        let work = d.work
+        for _ in 0..3 {
+            for conn in 1u64..=9 { d.hear(conn, join(room, "wrong password", "p$conn")) }
+            d.run()
+        }
+        assert d.work == work + 5
+        let _ = d.take(1)
+        assert refused(d.ask(1, join(room, "password", "p1")), .TryLater { seconds: 60 })
     }
 }

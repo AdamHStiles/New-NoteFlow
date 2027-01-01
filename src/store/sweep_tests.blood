@@ -46,7 +46,7 @@ struct Snapshot { rev: i64 }
 fn observe() -> str needs { Store, sql.Db } fails { Error, sql.Error } {
     let out: Vec<str> = []
     for file in Store.files("r")? {
-        let doc = Store.load_file("r", file.id)?
+        let doc = Store.load_file("r", file.id, 0)?
         let .Ok(log) = try doc.since(0) else { return "no log" }
         let ids: Vec<str> = []
         for a in log { ids.push("${a.client}/${a.seq}") }
@@ -84,7 +84,7 @@ fn play_steps(plan: Plan, acked: std.sync.Atomic<u64>) needs { Store, std.sim.Di
             // A disk error during the first step. Carry on, as a server would.
             let first = try step(n)
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
-            if first.is_err() && Store.load_file("r", 1)?.rev() == 0 { step(n)? }
+            if first.is_err() && Store.load_file("r", 1, 0)?.rev() == 0 { step(n)? }
         } else {
             step(n)?
         }

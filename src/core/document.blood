@@ -23,7 +23,7 @@ pub struct Accepted {
 
 @derive(Copy, Eq, Show)
 pub enum Rejected {
-    /// The client named a revision that does not exist yet.
+    /// The client named a revision that does not exist yet, or is older than `Document.first`.
     UnknownRevision
     /// An earlier edit from this client never arrived.
     MissingEdit
@@ -38,33 +38,43 @@ pub struct Corrupt {}
 @derive(Eq)
 pub struct Document {
     priv text: str
-    /// `log[i]` is revision `i + 1`.
+    /// Edits up to this revision are not in `log`.
+    priv first: u64
+    /// `log[i]` is revision `first + i + 1`.
     priv log: Vec<Accepted>
     /// Each client's latest accepted `seq`.
     priv latest: Map<u64, u64>
 }
 
-pub fn Document.new(move text: str) -> Document { Document { text: move text, log: [], latest: Map.new() } }
+pub fn Document.new(move text: str) -> Document { Document { text: move text, first: 0, log: [], latest: Map.new() } }
 
-/// Rebuilds a document from storage: its text at some revision, and every edit ever accepted.
-/// Only edits after that revision are applied again. Fails if the log has a gap or does not fit.
-pub fn Document.restore(move text: str, text_rev: u64, move log: Vec<Accepted>) -> Document fails { Corrupt } {
-    if text_rev > log.len() { fail Corrupt {} }
-    let latest: Map<u64, u64> = Map.new()
+/// Rebuilds a document from storage: its text at revision `text_rev`, every edit after revision
+/// `first`, and each client's latest `seq`. Fails if those do not fit together.
+pub fn Document.restore(move text: str, text_rev: u64, first: u64, move log: Vec<Accepted>, move latest: Map<u64, u64>) -> Document fails { Corrupt } {
+    if text_rev < first || text_rev - first > log.len() { fail Corrupt {} }
+    let seen: Map<u64, u64> = Map.new()
     for i in 0..log.len() {
-        if log[i].rev != i + 1 || log[i].seq != (latest.get(log[i].client) ?? 0) + 1 { fail Corrupt {} }
-        latest.insert(log[i].client, log[i].seq)
-        if i >= text_rev {
-            let next: Option<str> = try log[i].edit.apply(text)
+        let a = log[i].clone()
+        if a.rev != first + i + 1 { fail Corrupt {} }
+        if seen.lookup(a.client) is .Some(seq) && a.seq != seq + 1 { fail Corrupt {} }
+        seen.insert(a.client, a.seq)
+        if a.rev > text_rev {
+            let next: Option<str> = try a.edit.apply(text)
             text = next ?? fail Corrupt {}
         }
     }
-    Document { text: move text, log: move log, latest: move latest }
+    for client in seen.keys_view() {
+        if latest.lookup(client) != seen.lookup(client) { fail Corrupt {} }
+    }
+    Document { text: move text, first, log: move log, latest: move latest }
 }
 
 pub fn Document.text(d: Document) -> view str from { d } { d.text }
 
-pub fn Document.rev(d: Document) -> u64 { d.log.len() }
+pub fn Document.rev(d: Document) -> u64 { d.first + d.log.len() }
+
+/// The oldest revision a client can still continue from.
+pub fn Document.first(d: Document) -> u64 { d.first }
 
 /// Accepts an edit. Send the result to every client of the file, its author included.
 /// `.None` means this edit was accepted before and there is nothing to do. A rejected edit
@@ -73,7 +83,7 @@ pub fn Document.submit(mut d: Document, s: Submission) -> Option<Accepted> fails
     let latest = d.latest.get(s.client) ?? 0
     if s.seq <= latest { return .None }
     if s.seq - latest > 1 { fail .MissingEdit }
-    if s.base > d.rev() { fail .UnknownRevision }
+    if s.base > d.rev() || s.base < d.first { fail .UnknownRevision }
     let (edit, text) = try { d.rebase(s)? } catch { e => fail Rejected.Invalid(e) }
     let a = Accepted { rev: d.rev() + 1, client: s.client, seq: s.seq, edit: move edit }
     d.text = move text
@@ -85,15 +95,15 @@ pub fn Document.submit(mut d: Document, s: Submission) -> Option<Accepted> fails
 /// The submitted edit moved past everything accepted since its base, and the resulting text.
 priv fn Document.rebase(d: Document, s: Submission) -> (Edit, str) fails { InvalidEdit } {
     let edit = s.edit.clone()
-    for i in s.base..d.rev() { edit = edit.transform(d.log[i].edit, .Theirs)? }
+    for i in s.base - d.first..d.log.len() { edit = edit.transform(d.log[i].edit, .Theirs)? }
     let text = edit.apply(d.text)?
     (move edit, move text)
 }
 
 /// Every edit after revision `rev`, for a client that is catching up.
 pub fn Document.since(d: Document, rev: u64) -> Vec<Accepted> fails { Rejected } {
-    if rev > d.rev() { fail .UnknownRevision }
-    d.log.slice(rev, d.rev())
+    if rev > d.rev() || rev < d.first { fail .UnknownRevision }
+    d.log.slice(rev - d.first, d.log.len())
 }
 
 /// What `client` may see of this edit. A client ID is the secret that lets a client resume its

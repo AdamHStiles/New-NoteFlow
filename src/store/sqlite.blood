@@ -139,6 +139,9 @@ priv struct HeadRow { rev: i64, snapshot_rev: i64, snapshot: str }
 priv struct EditRow { rev: i64, client: i64, seq: i64, edit: str }
 
 @derive(sql.Row)
+priv struct WriterRow { client: i64, seq: i64 }
+
+@derive(sql.Row)
 priv struct MessageRow { id: i64, sender: str, text: str, at_ms: i64 }
 
 /// A single integer column, named `n`.
@@ -177,11 +180,11 @@ priv layer Tables: Store needs { sql.Db, sql.sqlite.Sqlite } fails { Error } {
         out
     }
 
-    fn load_file(room: str, file: u64) -> core.Document fails { Error } {
+    fn load_file(room: str, file: u64, since: u64) -> core.Document fails { Error } {
         // One transaction, so that the snapshot and the log are of the same moment.
         let tx = begin("load_file")?
         errdefer roll_back(tx)
-        let document = provide { sql.InTx(tx) } { read_document(room, file)? }
+        let document = provide { sql.InTx(tx) } { read_document(room, file, since)? }
         commit("load_file", tx)?
         document
     }
@@ -232,13 +235,15 @@ priv fn insert_file(room: str, name: str, text: str) -> core.FileInfo needs { sq
     core.FileInfo { id: id.cast_unsigned(), name: name.clone() }
 }
 
-priv fn read_document(room: str, file: u64) -> core.Document needs { sql.Db } fails { Error } {
+priv fn read_document(room: str, file: u64, since: u64) -> core.Document needs { sql.Db } fails { Error } {
     let id = file.cast_signed()
     let head = rows<HeadRow>("load_file", sql"SELECT f.rev AS rev, s.rev AS snapshot_rev, s.text AS snapshot FROM files f JOIN snapshots s ON s.file = f.id WHERE f.id = $id AND f.room = $room")?
     if head.is_empty() { fail Error.NoSuchFile }
-    let saved = rows<EditRow>("load_file", sql"SELECT rev, client, seq, edit FROM edits WHERE file = $id ORDER BY rev")?
+    let first = std.num.min(since, head[0].snapshot_rev.cast_unsigned())
+    let after = first.cast_signed()
+    let saved = rows<EditRow>("load_file", sql"SELECT rev, client, seq, edit FROM edits WHERE file = $id AND rev > $after ORDER BY rev")?
     // A log that lost its end would otherwise load as an older text.
-    if saved.len() != head[0].rev.cast_unsigned() { fail Error.Corrupt }
+    if first + saved.len() != head[0].rev.cast_unsigned() { fail Error.Corrupt }
     let log: Vec<core.Accepted> = Vec.with_capacity(saved.len())
     for r in saved {
         let edit: Option<core.Edit> = try std.json.decode<core.Edit>(r.edit)
@@ -249,7 +254,11 @@ priv fn read_document(room: str, file: u64) -> core.Document needs { sql.Db } fa
             edit: edit ?? fail Error.Corrupt,
         })
     }
-    let document: Option<core.Document> = try core.Document.restore(head[0].snapshot.clone(), head[0].snapshot_rev.cast_unsigned(), move log)
+    let latest: Map<u64, u64> = Map.new()
+    for w in rows<WriterRow>("load_file", sql"SELECT client, seq FROM writers WHERE file = $id")? {
+        latest.insert(w.client.cast_unsigned(), w.seq.cast_unsigned())
+    }
+    let document: Option<core.Document> = try core.Document.restore(head[0].snapshot.clone(), head[0].snapshot_rev.cast_unsigned(), first, move log, move latest)
     document ?? fail Error.Corrupt
 }
 

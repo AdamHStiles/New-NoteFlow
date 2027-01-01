@@ -1,0 +1,121 @@
+/// The whole server over real sockets, with real password hashing and a database on disk.
+namespace server
+
+fn dial(port: u16) -> http.WsConn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { http.WsConnError } {
+    let big = http.WsClientConfig { max_frame_bytes: 40_000_000, max_message_bytes: 40_000_000 }
+    http.WsConn.connect("ws://127.0.0.1:$port/r/x", [], .None, http.WsDialConfig { allow_insecure: true, allow_private_ips: true, client: big })?
+}
+
+fn tell(mut c: http.WsConn, r: core.Request)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { http.WsConnError } {
+    c.send_text(std.json.encode(r), http.read_deadline(std.sys.Clock.now(), 30_000))?
+}
+
+/// The next notice. `.None` once the server has closed.
+fn next(mut c: http.WsConn) -> Option<core.Notice>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { http.WsConnError } {
+    let by = http.read_deadline(std.sys.Clock.now(), 30_000)
+    loop {
+        let .Some(ev) = c.next_event(by)? else { return .None }
+        if ev is .Message(.Text(t)) { return try std.json.decode<core.Notice>(t) }
+        if ev is .Closed(_) { return .None }
+    }
+}
+
+/// Runs the server on `path` while `client` uses it, then stops it and closes the database.
+fn with_server(path: str, client: u16 -> bool)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, socket.PeerLookup, crypto.Crypto } {
+    let ports = std.sync.Channel.new<u16>(1)
+    defer std.sync.Channel.release(move ports)
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let passed = false
+    let served = false
+    scope {
+        let server = fork { run_on(path, ports, stop) }
+        passed = client(ports.recv() ?? 0)
+        stop.store(true, .Release)
+        served = server.join_ok()
+    }
+    assert passed && served
+}
+
+fn run_on(path: str, ports: std.sync.Channel<u16>, stop: std.sync.Atomic<bool>) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, socket.PeerLookup, crypto.Crypto } {
+    // Ends the wait for a port if the server cannot start.
+    defer ports.close()
+    let ok: Option<()> = try {
+        provide { sql.sqlite.Open(path, .{}), store.Sqlite } {
+            let config = socket.Config {}
+            let trusted = config.max_trusted_message_bytes
+            let sockets = socket.Server.bind(std.sys.SocketAddr.localhost(0), config)?
+            defer sockets.close()
+            let _ = ports.try_send(sockets.port())
+            serve(mut sockets, trusted, stop)?
+        }
+    }
+    ok.is_some()
+}
+
+/// Two people share a 5 MB file and type into it. Returns the room.
+fn first_visit(port: u16, mut room: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { http.WsConnError, core.InvalidEdit } {
+    let ann = dial(port)?
+    defer ann.abort()
+    let bob = dial(port)?
+    defer bob.abort()
+    tell(mut ann, .CreateRoom { protocol: core.PROTOCOL, name: "Team", password: "password" })?
+    let .Some(.RoomCreated { room: made }) = next(mut ann)? else { return false }
+    room = made.clone()
+    tell(mut bob, join(room, "not the password", "bob"))?
+    if next(mut bob)? != .Some(.Refused { why: .WrongRoomOrPassword }) { return false }
+    tell(mut ann, join(room, "password", "ann"))?
+    if !(next(mut ann)? is .Some(.Joined { people: 1, .. })) { return false }
+    tell(mut bob, join(room, "password", "bob"))?
+    if !(next(mut bob)? is .Some(.Joined { people: 2, .. })) { return false }
+    if next(mut ann)? != .Some(.People { count: 2 }) { return false }
+
+    tell(mut ann, .AddFile { name: "big.txt", text: "a".repeat(core.MAX_FILE - 100) })?
+    let .Some(.FileAdded { file }) = next(mut ann)? else { return false }
+    if next(mut bob)? != .Some(.FileAdded { file: file.clone() }) { return false }
+    tell(mut ann, .OpenFile { file: file.id })?
+    let .Some(.FileOpened { client, text, .. }) = next(mut ann)? else { return false }
+    tell(mut bob, .OpenFile { file: file.id })?
+    if !(next(mut bob)? is .Some(.FileOpened { .. })) { return false }
+    let typed = core.Replica.new(client, 0, text.clone())
+    let .Some(s) = typed.edit(insert(text.len(), 0, "é")?)? else { return false }
+    tell(mut ann, .Submit { file: file.id, edit: s })?
+    let heard = next(mut bob)?
+    heard == .Some(.Edited { file: file.id, edit: core.Accepted { rev: 1, client: 0, seq: 0, edit: insert(text.len(), 0, "é")? } })
+}
+
+fn second_visit(port: u16, room: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } fails { http.WsConnError } {
+    let bob = dial(port)?
+    defer bob.abort()
+    tell(mut bob, join(room, "password", "bob"))?
+    let .Some(.Joined { files, .. }) = next(mut bob)? else { return false }
+    if files.len() != 1 { return false }
+    tell(mut bob, .OpenFile { file: files[0].id })?
+    let .Some(.FileOpened { rev, text, .. }) = next(mut bob)? else { return false }
+    rev == 1 && text.starts_with("éa") && text.len() == core.MAX_FILE - 98
+}
+
+test "STORE-1 EDIT-5 ROOM-3 two people over real sockets, before and after a restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, tls.Disabled, socket.PeerLookup, crypto.awslc.Sys, crypto.awslc.Live } {
+        let dir = std.r#test.TempDir.with_prefix("noteflow-server-")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "nf.db")
+        let room = ""
+        with_server(path) { port => first_visit(port, mut room) ?? false }
+        with_server(path) { port => second_visit(port, room) ?? false }
+    }
+}
+
+test "ROOM-3 IPv6 addresses count by network and IPv4 ones singly" {
+    assert address_key("2001:db8:1:2:3:4:5:6") == address_key("2001:db8:1:2::9")
+    assert address_key("2001:db8:1:2::9") != address_key("2001:db8:1:3::9")
+    assert address_key("1.2.3.4") == "1.2.3.4" && address_key("") == ""
+    assert address_key("::ffff:1.2.3.4") != address_key("::ffff:1.2.3.5")
+}

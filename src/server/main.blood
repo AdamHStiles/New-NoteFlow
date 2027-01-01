@@ -1,0 +1,51 @@
+namespace server
+
+@derive(cli.Command)
+priv struct Cli {
+    @cli.Command(default: "127.0.0.1:8080", value_name: "ADDRESS", help: "where to listen. Put a reverse proxy in front to offer wss:// to other machines") listen: str,
+    @cli.Command(default: "noteflow.db", value_name: "FILE", help: "the database, created if missing") db: str,
+    @cli.Command(help: "take each client's address from X-Forwarded-For. Only when a proxy is the sole way in") behind_proxy: bool,
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, socket.PeerLookup, crypto.awslc.Sys, crypto.awslc.Live } {
+        try {
+            let options = cli.parse<Cli>(std.os.args())?
+            let address = std.sys.SocketAddr.parse(options.listen)?
+            let code: Option<u8> = try {
+                provide { sql.sqlite.Open(options.db, .{}), store.Sqlite } { start(address, options.behind_proxy) }
+            }
+            code ?? problem("cannot open the database ${options.db}")
+        } catch {
+            cli.Usage { message, code, .. } => {
+                std.sys.Stdio.eprintln(message)
+                code
+            },
+            std.Malformed { .. } => problem("--listen needs an address and port, such as 127.0.0.1:8080"),
+        }
+    }
+}
+
+/// Returns the exit code.
+priv fn start(address: std.sys.SocketAddr, behind_proxy: bool) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, socket.PeerLookup, crypto.Crypto, store.Store } {
+    let config = socket.Config { behind_proxy }
+    // Seen from here, everyone comes from the proxy.
+    if behind_proxy { config.max_per_ip = config.max_connections }
+    let trusted = config.max_trusted_message_bytes
+    try {
+        let sockets = socket.Server.bind(address, config)?
+        defer sockets.close()
+        std.sys.Stdio.eprintln("NoteFlow server on port ${sockets.port()}")
+        serve(mut sockets, trusted, std.sync.Atomic.new(false))?
+        0
+    } catch {
+        std.sys.IoError { kind, .. } => problem("network: $kind"),
+        std.os.Errno { code } => problem("system error $code"),
+    }
+}
+
+priv fn problem(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+    1
+}

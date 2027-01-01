@@ -14,13 +14,13 @@ struct Typist {
 
 struct Session { d: Desk, people: Vec<Typist>, room: str, file: u64, next_conn: u64, broken: bool }
 
-fn start(text: str, count: u64) -> Session needs { store.Store, std.sys.Random } fails { std.os.Errno } {
+fn new_session(text: str, count: u64) -> Session needs { store.Store, std.sys.Random } fails { std.os.Errno } {
     let d = desk(count)?
     let (room, file) = d.set_up(count, text)
     let people: Vec<Typist> = []
     for conn in 1..=count {
-        let (client, rev, text) = opened(d.ask(conn, .OpenFile { file }))
-        people.push(Typist { conn, online: true, copy: core.Replica.new(client, rev, text), client, unread: [] })
+        let (client, rev, now) = opened(d.ask(conn, .OpenFile { file }))
+        people.push(Typist { conn, online: true, copy: core.Replica.new(client, rev, now), client, unread: [] })
     }
     Session { d, people, room, file, next_conn: count + 1, broken: false }
 }
@@ -46,7 +46,7 @@ fn Session.read(mut s: Session, i: u64) needs { store.Store, std.sys.Random } {
     match n {
         .Edited { edit, .. } => {
             let got: Option<core.Received> = try s.people[i].copy.receive(edit)
-            if got is .Some(g) { s.submit(i, g.send.clone()) } else { s.broken = true }
+            if got is .Some(g) { s.submit(i, g.send) } else { s.broken = true }
         },
         .FileResumed { .. } => s.submit(i, s.people[i].copy.unconfirmed()),
         .Refused { .. } => s.broken = true,
@@ -86,7 +86,7 @@ fn random_edit(mut t: std.Tape, text: str) -> core.Edit fails { core.InvalidEdit
 fn play(mut t: std.Tape, mut seen: verify.ReachTracker) -> bool
     needs { store.Store, std.sys.Random, Fault } fails { std.os.Errno, core.InvalidEdit, store.Error } {
     Fault.set(0)
-    let s = start(random_text(mut t, 6), t.uint_span(2, 4))?
+    let s = new_session(random_text(mut t, 6), t.uint_span(2, 4))?
     for _ in 0..t.pick(60) {
         let i = t.pick(s.people.len())
         match t.pick(9) {
@@ -104,6 +104,8 @@ fn play(mut t: std.Tape, mut seen: verify.ReachTracker) -> bool
             _ => if !s.people[i].online {
                 let _ = seen.sometimes("came back with unsaved typing", !s.people[i].copy.is_saved())
                 let _ = seen.sometimes("came back to a file nobody had open", s.d.hub.files.is_empty())
+                let back = s.d.hub.files.get_view(s.file) is .Some(f) && f.doc.first() > s.people[i].copy.rev()
+                let _ = seen.sometimes("came back from before what is in memory", back)
                 s.come_back(i)
             },
         }
@@ -119,14 +121,14 @@ fn play(mut t: std.Tape, mut seen: verify.ReachTracker) -> bool
         if s.broken { return false }
         if quiet { break }
     }
-    let saved = store.Store.load_file(s.room, s.file)?
+    let saved = store.Store.load_file(s.room, s.file, store.LATEST)?
     for p in s.people { if p.copy.text() != saved.text() || p.copy.rev() != saved.rev() || !p.copy.is_saved() { return false } }
     true
 }
 
 test "EDIT-1 SYNC-2 STORE-2 random sessions through the server end in agreement with the disk" {
     let seen = verify.ReachTracker.new()
-    for name in ["several edits saved at once", "a save failed", "came back with unsaved typing", "came back to a file nobody had open"] {
+    for name in ["several edits saved at once", "a save failed", "came back with unsaved typing", "came back to a file nobody had open", "came back from before what is in memory"] {
         seen.expect(.Sometimes, name)
     }
     provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.MemFs, Switch, sql.sqlite.Open("/data/nf.db", .{}), store.Sqlite, Flaky } {

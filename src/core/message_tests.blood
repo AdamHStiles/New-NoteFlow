@@ -41,18 +41,30 @@ priv fn restores(mut t: std.Tape) -> bool fails { InvalidEdit, Rejected, Corrupt
         texts.push(d.text().to_owned())
     }
     let rev = t.pick(texts.len())
-    Document.restore(texts[rev].clone(), rev, d.since(0)?)? == d
+    let first = t.pick(rev + 1)
+    let r = Document.restore(texts[rev].clone(), rev, first, d.since(first)?, d.latest.clone())?
+    let too_old: Result<Vec<Accepted>, Rejected> = if first > 0 { try r.since(first - 1) } else { .Err(.UnknownRevision) }
+    // From here on it behaves as the original does.
+    let next = Submission { client: 1, seq: seqs[0] + 1, base: first, edit: draw_edit(mut t, texts[first])? }
+    r.text() == d.text() && r.rev() == d.rev() && r.first() == first && r.since(first)? == d.since(first)?
+        && too_old == .Err(.UnknownRevision) && r.submit(next)? == d.submit(next)? && r.text() == d.text()
 }
 
 test "a damaged log is refused" {
     let d = Document.new("ab")
     for seq in 1..=3 { let _ = d.submit(Submission { client: 1, seq, base: seq - 1, edit: insert_at(1 + seq, 0, "x")? })? }
     let log = d.since(0)?
-    assert (try Document.restore("ab", 0, log.clone())).is_ok()
-    assert (try Document.restore("ab", 4, log.clone())).is_err()
-    assert (try Document.restore("abc", 0, log.clone())).is_err()
-    assert (try Document.restore("ab", 0, [log[0].clone(), log[2].clone()])).is_err()
-    assert (try Document.restore("ab", 0, [log[0].clone(), log[0].clone()])).is_err()
+    let latest = d.latest.clone()
+    let behind: Map<u64, u64> = Map.new()
+    behind.insert(1, 2)
+    assert (try Document.restore("ab", 0, 0, log.clone(), latest.clone())).is_ok()
+    assert (try Document.restore("ab", 4, 0, log.clone(), latest.clone())).is_err()
+    assert (try Document.restore("ab", 0, 1, [log[1].clone()], latest.clone())).is_err()
+    assert (try Document.restore("abc", 0, 0, log.clone(), latest.clone())).is_err()
+    assert (try Document.restore("ab", 0, 0, log.clone(), behind)).is_err()
+    assert (try Document.restore("ab", 0, 0, log.clone(), Map.new())).is_err()
+    assert (try Document.restore("ab", 0, 0, [log[0].clone(), log[2].clone()], latest.clone())).is_err()
+    assert (try Document.restore("ab", 0, 0, [log[0].clone(), log[0].clone()], latest.clone())).is_err()
 }
 
 test "other people's client IDs are hidden" {

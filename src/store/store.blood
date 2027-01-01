@@ -19,6 +19,8 @@ pub enum Error {
     Database { detail: str }
 }
 
+pub const LATEST: u64 = std.u64.MAX
+
 pub service Store {
     fn create_room(room: Room) -> () fails { Error };
     fn room(id: str) -> Option<Room> fails { Error };
@@ -26,8 +28,9 @@ pub service Store {
     fn add_file(room: str, name: str, text: str) -> core.FileInfo fails { Error };
     /// In the order they were added.
     fn files(room: str) -> Vec<core.FileInfo> fails { Error };
-    /// The file with every edit ever saved.
-    fn load_file(room: str, file: u64) -> core.Document fails { Error };
+    /// The file with every saved edit after revision `since`, and possibly some before it. Pass
+    /// `LATEST` to load as little as possible.
+    fn load_file(room: str, file: u64, since: u64) -> core.Document fails { Error };
     /// Saves edits, which may be to several files, all or nothing. Once this returns they
     /// survive a crash, so only then may anyone be told about them.
     fn save_edits(edits: Vec<FileEdit>) -> () fails { Error };

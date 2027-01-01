@@ -43,7 +43,7 @@ priv enum Asking { Create { name: str }, Join { room: str, name: str } }
 priv struct OpenFile {
     doc: core.Document
     viewers: Vec<u64>
-    /// The revision of the newest snapshot, as far as we know.
+    /// The revision of the newest snapshot, or an older one.
     snapshot: u64
 }
 
@@ -146,7 +146,11 @@ priv fn Hub.handle(mut h: Hub, conn: u64, r: core.Request, now: Now) needs { sto
             let ip = h.person(conn)?.ip.clone()
             let found = trouble(try store.Store.room(room))?
             let seconds = h.guard.attempt(room, ip, now.mono_ns)
-            if seconds > 0 { fail .TryLater { seconds } }
+            if seconds > 0 {
+                // Tries still being checked count as wrong until then. People at one address who
+                // all join at once should not wait as long as someone guessing.
+                fail .TryLater { seconds: if h.is_checking(ip) { 1 } else { seconds } }
+            }
             h.leave(conn)
             let stored: Option<str> = match found { .Some(f) => .Some(f.password_hash.clone()), .None => .None }
             h.ask(conn, .Join { room: room.clone(), name }, password, .Check { stored })
@@ -169,7 +173,7 @@ priv fn Hub.handle(mut h: Hub, conn: u64, r: core.Request, now: Now) needs { sto
             h.tell_room(room, core.Notice.FileAdded { file })
         },
         .OpenFile { file } => {
-            h.open(conn, file)?
+            h.open(conn, file, store.LATEST)?
             let client: u64 = 0
             while client == 0 { client = random_u64()? }
             h.view_file(conn, file, client)
@@ -181,7 +185,7 @@ priv fn Hub.handle(mut h: Hub, conn: u64, r: core.Request, now: Now) needs { sto
         .ResumeFile { file, client, rev } => {
             // 0 is what other people's edits are marked with.
             if client == 0 { fail .OutOfSync { file } }
-            h.open(conn, file)?
+            h.open(conn, file, rev)?
             let i = h.files.index_of(file) catch { NotFound => fail .NoSuchFile }
             let missed: Option<Vec<core.Accepted>> = try h.files.values_view()[i].doc.since(rev)
             let .Some(missed) = missed else { h.close_file(conn, file); fail .OutOfSync { file } }
@@ -270,16 +274,26 @@ priv fn Hub.snapshot(mut h: Hub, file: u64, after: u64) needs { store.Store } {
     }
 }
 
-/// Loads a file of this person's room unless it is open already, with everything in it saved.
-priv fn Hub.open(mut h: Hub, conn: u64, file: u64) needs { store.Store } fails { core.Refusal } {
+priv fn Hub.is_checking(h: Hub, ip: str) -> bool {
+    for p in h.people.values_view() { if p.asking.is_some() && p.ip == ip { return true } }
+    false
+}
+
+/// Opens a file of this person's room, with everything in it saved and every edit after `since`
+/// at hand. Nearly always those are in memory already, or few.
+priv fn Hub.open(mut h: Hub, conn: u64, file: u64, since: u64) needs { store.Store } fails { core.Refusal } {
     h.save()
     let room = h.room_of(conn)?
     let known = false
     for f in trouble(try store.Store.files(room))? { if f.id == file { known = true } }
     if !known { fail .NoSuchFile }
-    if h.files.contains(file) { return }
-    let doc = trouble(try store.Store.load_file(room, file))?
-    h.files.insert(file, OpenFile { snapshot: doc.rev(), doc, viewers: [] })
+    let viewers: Vec<u64> = []
+    if h.files.get_view(file) is .Some(f) {
+        if since >= f.doc.first() { return }
+        viewers = f.viewers.clone()
+    }
+    let doc = trouble(try store.Store.load_file(room, file, since))?
+    h.files.insert(file, OpenFile { snapshot: doc.first(), doc, viewers })
 }
 
 priv fn Hub.view_file(mut h: Hub, conn: u64, file: u64, client: u64) {
