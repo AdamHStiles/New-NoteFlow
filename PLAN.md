@@ -54,16 +54,17 @@ src/
   workspace.blood
   core/     edits, merging, client and server sync logic, messages   (pure, caps: [])
   server/   WebSocket event loop, rooms, SQLite
-  client/   native window, our own editor view, connection
+  editor/   reusable code editor for Blood's `ui`, knows nothing about NoteFlow
+  client/   native window and connection, uses `core` and `editor`
 ```
 
 - **Merging: operational transformation with one server order per file.** The server numbers each accepted edit. Clients adjust their unacknowledged edits around incoming ones. This is simpler than a CRDT because we always have a server, and small enough to model-check.
 - **Sync logic has no I/O.** Client and server sync are plain functions: state and message in, new state and replies out. The tests run the same code that ships.
 - **Each edit carries** a client ID, a sequence number and the revision it was based on. The server uses the first two to ignore resends.
-- **`core` owns the text**, cursor positions and undo. The window only draws them. Files use LF line endings inside NoteFlow.
+- **`core` owns the shared text** and decides what undo reverts. The editor shows that text and manages the cursor and selection. Files use LF line endings inside NoteFlow.
 - **Server connections:** one event loop over plain sockets, with a no-I/O state machine per connection. A client that falls too far behind is dropped and reconnects.
 - **Client connection:** `http.WsClient` (no I/O) driven by our own loop, not the blocking `WsConn`, so client and server can share a simulated run.
-- **Editor view:** our own. Blood's `v.editor` has no colours or line numbers, cannot both wheel-scroll and follow the cursor, and fails above 1 MiB.
+- **Editor: a separate package others can use**, as QScintilla was for the old app. It never imports `core`, `server` or `client`. The app gives it text and colours; it reports each local edit and accepts edits from outside without losing the cursor. Blood's `v.editor` has no colours or line numbers, cannot both wheel-scroll and follow the cursor, and fails above 1 MiB.
 - **Access:** the server checks the room password before sending anything. Use `wss://` outside your own machine, since passwords cross the network. A reverse proxy handles the encryption at first.
 - **Storage:** SQLite through `sql.sqlite`, with an edit log plus snapshots. The server acknowledges an edit only after saving it. Always WAL mode with `synchronous = FULL`: the default, `NORMAL`, loses acknowledged edits. Blood silently goes back to `NORMAL` after a disk error, so set it again after any database error.
 - **Messages:** JSON through `@derive(std.Json)`, with a protocol version.
@@ -103,7 +104,7 @@ Each phase ends with `blood test`, `blood check` and `blood lint` passing.
 **3. Server.** Messages, rooms, storage, WebSockets. *Done when* EDIT-5, SYNC-3, STORE-\*, ROOM-1 to ROOM-4, FILE-1, FILE-2 and CHAT-1 pass on the server, including simulated network and crash tests.
 
 **4. Client.** In two steps:
-- **4a. Editor view.** Visible rows only, colours, line numbers, cursor, selection, scrolling, clipboard. Before building it, try what phase 0 did not: clipboard access, drag selection, and waking the window when network data arrives (`Window.watch_fd` looks right).
+- **4a. Editor package.** Visible rows only, colours, line numbers, cursor, selection, scrolling, clipboard. Before building it, try what phase 0 did not: clipboard access, drag selection, and waking the window when network data arrives (`Window.watch_fd` looks right). *Done when* it has its own tests, README and a small example app that runs without NoteFlow.
 - **4b. The app.** Screens to create and join a room, files, editor, chat, status. *Done when* the remaining requirements pass headlessly and two real windows can edit one file.
 
 **5. Finish.** Load test, large files, packaging and deployment.
