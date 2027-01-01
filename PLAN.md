@@ -53,15 +53,19 @@ A room replaces the old app's channel: it holds one set of files and one chat.
 src/
   workspace.blood
   core/     edits, merging, client and server sync logic, messages   (pure, caps: [])
-  server/   WebSockets, rooms, SQLite
-  client/   native window and connection
+  server/   WebSocket event loop, rooms, SQLite
+  client/   native window, our own editor view, connection
 ```
 
 - **Merging: operational transformation with one server order per file.** The server numbers each accepted edit. Clients adjust their unacknowledged edits around incoming ones. This is simpler than a CRDT because we always have a server, and small enough to model-check.
 - **Sync logic has no I/O.** Client and server sync are plain functions: state and message in, new state and replies out. The tests run the same code that ships.
 - **Each edit carries** a client ID, a sequence number and the revision it was based on. The server uses the first two to ignore resends.
-- **Access:** the server checks the room password before sending anything. Use `wss://` outside your own machine, since passwords cross the network.
-- **Storage:** SQLite through `sql.sqlite`, with an edit log plus snapshots. The server acknowledges an edit only after saving it.
+- **`core` owns the text**, cursor positions and undo. The window only draws them. Files use LF line endings inside NoteFlow.
+- **Server connections:** one event loop over plain sockets, with a no-I/O state machine per connection. A client that falls too far behind is dropped and reconnects.
+- **Client connection:** `http.WsClient` (no I/O) driven by our own loop, not the blocking `WsConn`, so client and server can share a simulated run.
+- **Editor view:** our own. Blood's `v.editor` has no colours or line numbers, cannot both wheel-scroll and follow the cursor, and fails above 1 MiB.
+- **Access:** the server checks the room password before sending anything. Use `wss://` outside your own machine, since passwords cross the network. A reverse proxy handles the encryption at first.
+- **Storage:** SQLite through `sql.sqlite`, with an edit log plus snapshots. The server acknowledges an edit only after saving it. Always WAL mode with `synchronous = FULL`: the default, `NORMAL`, loses acknowledged edits. Blood silently goes back to `NORMAL` after a disk error, so set it again after any database error.
 - **Messages:** JSON through `@derive(std.Json)`, with a protocol version.
 
 ## Testing
@@ -72,8 +76,8 @@ src/
 | Differential tests (`verify.compare`) | The fast edit code matches a slow, obvious version |
 | Model checking (`verify.spec`) | Every ordering of 2 clients and a few edits, with lost connections and resends, ends converged (EDIT-1, SYNC-2) |
 | Conformance (`Spec.conform`) | The real sync code behaves like the model |
-| Simulated network (`std.sim.SimHost`) | Several clients with delays and disconnects, repeatable from a seed (SYNC-1 to 3) |
-| Crash sweep (`sim_fs_cut_sweep`) | Power loss at each disk write loses no acknowledged edit (STORE-2) |
+| Simulated network (`std.sim.SimHost`) | Several clients with delays and disconnects, repeatable from a seed (SYNC-1 to 3). An outage must end in a reconnect, because the simulator drops data sent during it. Slow clients need real local sockets |
+| Crash sweep (`sim_fs_cut_sweep`) | Power loss at each disk write loses no acknowledged edit (STORE-2). Must fail with `synchronous = NORMAL` |
 | Swapped services | In-memory database, files and clock for all server tests |
 | Headless UI (`ui.FakeShell`) | Clicks and typing without opening a window |
 | Planted bugs (`verify.breaks`) | The tests fail when we break the merge or sync rules on purpose |
@@ -87,10 +91,10 @@ Write a failing test for the requirement first, then the code. Save the replay t
 
 Each phase ends with `blood test`, `blood check` and `blood lint` passing.
 
-**0. Prove the risky parts.** Small throwaway experiments, before we depend on them:
-- A native window with `ui` opens under WSL, and `v.editor` handles remote edits, undo and scrolling. Its docs say wheel scrolling inside the editor is not wired up yet.
-- A server WebSocket echo. `http` has a full WebSocket client, but servers only get the upgrade and the frame encoder/decoder, so we must write the connection layer.
-- SQLite runs on the simulated disk, so the crash sweep is possible.
+**0. Prove the risky parts. Done.** Results are in `docs/phase0/`:
+- [Editor](docs/phase0/editor.md): windows, input, remote edits and own-only undo work, but we must build the editor view.
+- [WebSocket server](docs/phase0/websocket.md): works on real and simulated networks with a small connection layer of our own.
+- [SQLite](docs/phase0/sqlite.md): works, and the crash sweep catches planted bugs.
 
 **1. Merging.** `core` edit type: apply, combine, transform. *Done when* EDIT-3 and EDIT-4 pass and planted bugs are caught.
 
@@ -98,7 +102,9 @@ Each phase ends with `blood test`, `blood check` and `blood lint` passing.
 
 **3. Server.** Messages, rooms, storage, WebSockets. *Done when* EDIT-5, SYNC-3, STORE-\*, ROOM-1 to ROOM-4, FILE-1, FILE-2 and CHAT-1 pass on the server, including simulated network and crash tests.
 
-**4. Client.** Screens to create and join a room, files, editor, chat, status. *Done when* the remaining requirements pass headlessly and two real windows can edit one file.
+**4. Client.** In two steps:
+- **4a. Editor view.** Visible rows only, colours, line numbers, cursor, selection, scrolling, clipboard. Before building it, try what phase 0 did not: clipboard access, drag selection, and waking the window when network data arrives (`Window.watch_fd` looks right).
+- **4b. The app.** Screens to create and join a room, files, editor, chat, status. *Done when* the remaining requirements pass headlessly and two real windows can edit one file.
 
 **5. Finish.** Load test, large files, packaging and deployment.
 
@@ -112,3 +118,5 @@ Still open, with the default we'll use unless you change it:
 
 - **Other people's cursors:** add after phase 4.
 - **Highlighting:** Blood's `syntax` package does not list HTML, CSS, XML, Markdown, Ruby, Lua or Java, which the old app handled. Plain text for those at first.
+- **File limit (FILE-1):** UTF-8 text files up to 5 MB. The old app allowed any file up to about 50 MB per message.
+- **Typing with an input method** (Japanese, Chinese and so on): after the first version. Pasting such text still has to work.
