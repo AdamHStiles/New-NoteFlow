@@ -75,8 +75,7 @@ src/
 |---|---|
 | Property tests, with shrinking | Merging converges, text survives, UTF-8 stays valid, messages round-trip (EDIT-1, 3, 4) |
 | Differential tests (`verify.compare`) | The fast edit code matches a slow, obvious version |
-| Model checking (`verify.spec`) | Every ordering of 2 clients and a few edits, with lost connections and resends, ends converged (EDIT-1, SYNC-2) |
-| Conformance (`Spec.conform`) | The real sync code behaves like the model |
+| Model checking (`verify.spec`) | Every ordering of small sessions of the real client and server code, with dropped connections, resends and late messages, ends with everyone agreeing (EDIT-1, SYNC-2) |
 | Simulated network (`std.sim.SimHost`) | Several clients with delays and disconnects, repeatable from a seed (SYNC-1 to 3). An outage must end in a reconnect, because the simulator drops data sent during it. Slow clients need real local sockets |
 | Crash sweep (`sim_fs_cut_sweep`) | Power loss at each disk write loses no acknowledged edit (STORE-2). Must fail with `synchronous = NORMAL` |
 | Swapped services | In-memory database, files and clock for all server tests |
@@ -99,7 +98,10 @@ Each phase ends with `blood test`, `blood check` and `blood lint` passing.
 
 **1. Merging. Done.** `src/core/edit.blood`: apply, compose, transform. EDIT-3 passes, and so does EDIT-4's checking of edits; the server must still use it (phase 3).
 
-**2. Sync.** Client and server sync logic, the model and conformance. *Done when* EDIT-1, EDIT-2 and SYNC-2 pass in `core`.
+**2. Sync. Done.** `src/core/document.blood` (server) and `src/core/replica.blood` (client). EDIT-1, EDIT-2 and SYNC-2 pass in `core`. The model checker runs the real code, so no separate model or conformance test is needed. Left for phase 3:
+- Save an accepted edit before sending it to anyone. If saving fails, reload the file from the database, because the copy in memory is already ahead.
+- The server picks client IDs and checks that each connection uses only its own.
+- The edit log is kept whole. Shortening it must not strand a client that is still catching up.
 
 **3. Server.** Messages, rooms, storage, WebSockets. *Done when* EDIT-5, SYNC-3, STORE-\*, ROOM-1 to ROOM-4, FILE-1, FILE-2 and CHAT-1 pass on the server, including simulated network and crash tests.
 

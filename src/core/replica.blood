@@ -1,0 +1,107 @@
+/// A client's side of sync: its own copy of a file, which changes at once when the user types.
+/// No I/O, and no idea whether it is online.
+namespace core
+
+@derive(Eq, Hash, Show)
+pub struct Replica {
+    priv client: u64
+    priv text: str
+    /// The last server revision this copy includes.
+    priv rev: u64
+    /// The `seq` of `sent`, or of the last edit sent.
+    priv seq: u64
+    /// The edit the server has not confirmed yet. At most one travels at a time.
+    priv sent: Option<Edit>
+    /// Everything typed since, waiting for its turn.
+    priv waiting: Option<Edit>
+}
+
+/// What to do after hearing from the server.
+@derive(Eq, Show)
+pub struct Received {
+    /// The change to the visible text.
+    pub show: Edit
+    pub send: Option<Submission>
+}
+
+/// The server's message does not continue from what this copy has. Nothing was changed;
+/// reconnect to catch up.
+@derive(Copy, Eq, Show)
+pub struct OutOfSync {}
+
+/// Starts from the server's text at revision `rev`. `client` must be new for every copy.
+pub fn Replica.new(client: u64, rev: u64, move text: str) -> Replica {
+    Replica { client, text: move text, rev, seq: 0, sent: .None, waiting: .None }
+}
+
+pub fn Replica.text(r: Replica) -> view str from { r } { r.text }
+
+pub fn Replica.rev(r: Replica) -> u64 { r.rev }
+
+/// True when the server has confirmed everything typed here.
+pub fn Replica.is_saved(r: Replica) -> bool { r.sent.is_none() }
+
+/// Applies what the user just did, and returns what to send, if anything.
+pub fn Replica.edit(mut r: Replica, edit: Edit) -> Option<Submission> fails { InvalidEdit } {
+    let text = edit.apply(r.text)?
+    if r.sent is .Some(_) {
+        r.waiting = .Some(if r.waiting is .Some(w) { w.compose(edit)? } else { edit.clone() })
+        r.text = move text
+        return .None
+    }
+    r.text = move text
+    r.send(edit.clone())
+}
+
+priv fn Replica.send(mut r: Replica, move edit: Edit) -> Option<Submission> {
+    r.seq += 1
+    r.sent = .Some(move edit)
+    r.unconfirmed()
+}
+
+/// The edit to send again after reconnecting, once the server has been told our `rev`.
+/// The server ignores it if the first copy did arrive.
+pub fn Replica.unconfirmed(r: Replica) -> Option<Submission> {
+    let .Some(edit) = r.sent else { return .None }
+    .Some(Submission { client: r.client, seq: r.seq, base: r.rev, edit: edit.clone() })
+}
+
+/// Takes in the next accepted edit, which may be our own.
+pub fn Replica.receive(mut r: Replica, a: Accepted) -> Received fails { OutOfSync } {
+    if a.rev != r.rev + 1 { fail OutOfSync {} }
+    if a.client == r.client {
+        if r.sent.is_none() || a.seq != r.seq { fail OutOfSync {} }
+        r.rev = a.rev
+        r.sent = .None
+        let waiting = std.mem.replace(mut r.waiting, .None)
+        let show = Edit.unchanged(r.text.len())
+        let send = if waiting is .Some(w) { r.send(w.clone()) } else { Option<Submission>.None }
+        return Received { show: move show, send: move send }
+    }
+    let m = try { r.meet(a.edit)? } catch { _ => fail OutOfSync {} }
+    r.rev = a.rev
+    r.sent = move m.sent
+    r.waiting = move m.waiting
+    r.text = move m.text
+    Received { show: move m.show, send: .None }
+}
+
+priv struct Met { show: Edit, sent: Option<Edit>, waiting: Option<Edit>, text: str }
+
+/// Moves someone else's edit past our unconfirmed ones, and ours past theirs. Theirs wins ties
+/// because the server already accepted it, which is also how the server will decide.
+priv fn Replica.meet(r: Replica, theirs: Edit) -> Met fails { InvalidEdit } {
+    let show = theirs.clone()
+    let sent: Option<Edit> = .None
+    let waiting: Option<Edit> = .None
+    if r.sent is .Some(s) {
+        sent = .Some(s.transform(show, .Theirs)?)
+        show = show.transform(s, .Mine)?
+    }
+    if r.waiting is .Some(w) {
+        waiting = .Some(w.transform(show, .Theirs)?)
+        show = show.transform(w, .Mine)?
+    }
+    let text = show.apply(r.text)?
+    Met { show: move show, sent: move sent, waiting: move waiting, text: move text }
+}

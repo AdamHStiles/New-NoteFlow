@@ -1,0 +1,77 @@
+/// The server's side of sync: the one true order of edits to a file. No I/O.
+namespace core
+
+/// An edit on its way to the server.
+@derive(Eq, Hash, Show)
+pub struct Submission {
+    pub client: u64
+    /// Counts a client's edits from 1, so a resent edit can be recognised.
+    pub seq: u64
+    /// The revision the edit was made on.
+    pub base: u64
+    pub edit: Edit
+}
+
+/// An edit in its final place: it turns revision `rev - 1` into `rev`.
+@derive(Eq, Hash, Show)
+pub struct Accepted {
+    pub rev: u64
+    pub client: u64
+    pub seq: u64
+    pub edit: Edit
+}
+
+@derive(Copy, Eq, Show)
+pub enum Rejected {
+    /// The client named a revision that does not exist yet.
+    UnknownRevision
+    /// An earlier edit from this client never arrived.
+    MissingEdit
+    /// The edit does not fit the text it claims to change.
+    Invalid(InvalidEdit)
+}
+
+@derive(Eq)
+pub struct Document {
+    priv text: str
+    /// `log[i]` is revision `i + 1`.
+    priv log: Vec<Accepted>
+    /// Each client's latest accepted `seq`.
+    priv latest: Map<u64, u64>
+}
+
+pub fn Document.new(move text: str) -> Document { Document { text: move text, log: [], latest: Map.new() } }
+
+pub fn Document.text(d: Document) -> view str from { d } { d.text }
+
+pub fn Document.rev(d: Document) -> u64 { d.log.len() }
+
+/// Accepts an edit. Send the result to every client of the file, its author included.
+/// `.None` means this edit was accepted before and there is nothing to do. A rejected edit
+/// changes nothing.
+pub fn Document.submit(mut d: Document, s: Submission) -> Option<Accepted> fails { Rejected } {
+    let latest = d.latest.get(s.client) ?? 0
+    if s.seq <= latest { return .None }
+    if s.seq - latest > 1 { fail .MissingEdit }
+    if s.base > d.rev() { fail .UnknownRevision }
+    let (edit, text) = try { d.rebase(s)? } catch { e => fail Rejected.Invalid(e) }
+    let a = Accepted { rev: d.rev() + 1, client: s.client, seq: s.seq, edit: move edit }
+    d.text = move text
+    d.log.push(a.clone())
+    d.latest.insert(s.client, s.seq)
+    .Some(move a)
+}
+
+/// The submitted edit moved past everything accepted since its base, and the resulting text.
+priv fn Document.rebase(d: Document, s: Submission) -> (Edit, str) fails { InvalidEdit } {
+    let edit = s.edit.clone()
+    for i in s.base..d.rev() { edit = edit.transform(d.log[i].edit, .Theirs)? }
+    let text = edit.apply(d.text)?
+    (move edit, move text)
+}
+
+/// Every edit after revision `rev`, for a client that is catching up.
+pub fn Document.since(d: Document, rev: u64) -> Vec<Accepted> fails { Rejected } {
+    if rev > d.rev() { fail .UnknownRevision }
+    d.log.slice(rev, d.rev())
+}

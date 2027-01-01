@@ -3,7 +3,7 @@
 namespace core
 
 /// Inserts `insert` at byte `at`, then deletes the `delete` bytes that followed it.
-@derive(Eq, Show)
+@derive(Eq, Hash, Show)
 pub struct Splice {
     pub at: u64
     pub delete: u64
@@ -12,7 +12,7 @@ pub struct Splice {
 
 /// Splices that all refer to the same starting text, which is `before` bytes long. They are in
 /// order and never touch: unchanged text separates each from the next.
-@derive(Eq, Show)
+@derive(Eq, Hash, Show)
 pub struct Edit {
     priv before: u64
     priv splices: Vec<Splice>

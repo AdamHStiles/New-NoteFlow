@@ -1,0 +1,345 @@
+namespace core
+
+// A whole session in one value: the real server and client code, and every message between them.
+// Each letter is typed at most once, so the letters in a text say exactly what was lost,
+// duplicated or deleted, without trusting the merge code.
+
+@derive(Eq, Hash)
+priv struct Link {
+    replica: Replica
+    online: bool = true
+    /// Sent over the current connection and not yet read by the server.
+    up: Vec<Submission> = []
+    /// Sent over a connection that has since dropped. It may still arrive, at any time or never.
+    late: Vec<Submission> = []
+    down: Vec<Accepted> = []
+    edits: u64
+    drops: u64
+}
+
+@derive(Eq, Hash)
+priv struct World {
+    server: Document
+    links: Vec<Link>
+    /// One bit per letter.
+    typed: u32
+    deleted: u32
+    /// The real code refused something in normal use.
+    refused: bool = false
+}
+
+/// A document's text and index follow from its log.
+impl std.Hash for Document { fn hash(d: Self) -> u64 { d.log.hash() } }
+
+@derive(Copy, Eq, Show)
+priv enum Act {
+    Insert { who: u64, at: u64 }
+    Delete { who: u64, at: u64 }
+    /// The server reads this client's next message.
+    Serve { who: u64 }
+    /// The server reads a message from this client's dropped connection.
+    ServeLate { who: u64 }
+    /// The client reads its next message.
+    Hear { who: u64 }
+    Drop { who: u64 }
+    Reconnect { who: u64 }
+}
+
+@derive(Copy, Eq)
+priv enum Bug { None, NeverResend, ResendAsNew, SkipCatchUp }
+
+/// What each client may do. `edits[i]` and `drops[i]` are client `i`'s budgets.
+priv struct Session { text: str, edits: Vec<u64>, drops: Vec<u64>, bug: Bug = .None }
+
+priv fn World.new(text: str, edits: Vec<u64>, drops: Vec<u64>) -> World {
+    let links: Vec<Link> = []
+    for i in 0..edits.len() {
+        links.push(Link { replica: Replica.new(i + 1, 0, text.clone()), edits: edits[i], drops: drops[i] })
+    }
+    World { server: Document.new(text.clone()), links: move links, typed: letters(text), deleted: 0 }
+}
+
+priv fn letters(text: str) -> u32 {
+    let set: u32 = 0
+    for i in 0..text.len() { set |= bit(text.byte(i)) }
+    set
+}
+
+priv fn bit(letter: u8) -> u32 { 1u32 << (letter - 'a').to_u32() }
+
+priv fn has_repeats(text: str) -> bool {
+    let seen: u32 = 0
+    for i in 0..text.len() {
+        if seen & bit(text.byte(i)) != 0 { return true }
+        seen |= bit(text.byte(i))
+    }
+    false
+}
+
+priv fn letter_at(w: World, who: u64, at: u64) -> u32 { bit(w.links[who].replica.text.byte(at)) }
+
+/// A letter no one has typed yet: each client counts through its own range.
+priv fn fresh_letter(w: World, who: u64) -> str {
+    ["cdefg", "hijkl", "mnopq"][who][w.links[who].edits - 1..w.links[who].edits].clone()
+}
+
+priv fn World.type(mut w: World, who: u64, at: u64, delete: u64, insert: str) {
+    let edit: Option<Edit> = try Edit.new(w.links[who].replica.text.len(), [Splice { at, delete, insert: insert.clone() }])
+    if edit is .Some(e) { w.edit(who, e) } else { w.refused = true }
+}
+
+priv fn World.edit(mut w: World, who: u64, edit: Edit) {
+    let sent: Option<Option<Submission>> = try w.links[who].replica.edit(edit)
+    let .Some(send) = sent else { w.refused = true; return }
+    if send is .Some(s) && w.links[who].online { w.links[who].up.push(s.clone()) }
+}
+
+priv fn World.serve(mut w: World, s: Submission) {
+    let answer: Option<Option<Accepted>> = try w.server.submit(s)
+    let .Some(accepted) = answer else { w.refused = true; return }
+    let .Some(a) = accepted else { return }
+    for i in 0..w.links.len() { if w.links[i].online { w.links[i].down.push(a.clone()) } }
+}
+
+priv fn World.hear(mut w: World, who: u64) -> Edit {
+    let next: Option<Accepted> = try w.links[who].down.remove(0)
+    let .Some(a) = next else { w.refused = true; return Edit.unchanged(0) }
+    let before = w.links[who].replica.text.clone()
+    let answer: Option<Received> = try w.links[who].replica.receive(a)
+    let .Some(got) = answer else { w.refused = true; return Edit.unchanged(0) }
+    // `show` must be exactly what changed on screen.
+    if (got.show.apply(before) ?? "?") != w.links[who].replica.text { w.refused = true }
+    if got.send is .Some(s) { w.links[who].up.push(s.clone()) }
+    got.show.clone()
+}
+
+priv fn World.drop(mut w: World, who: u64) {
+    w.links[who].online = false
+    for s in w.links[who].up { w.links[who].late.push(s.clone()) }
+    w.links[who].up.clear()
+    w.links[who].down.clear()
+}
+
+priv fn World.reconnect(mut w: World, who: u64, bug: Bug) {
+    w.links[who].online = true
+    let from = if bug is .SkipCatchUp { w.server.rev() } else { w.links[who].replica.rev() }
+    let missed: Option<Vec<Accepted>> = try w.server.since(from)
+    let .Some(down) = missed else { w.refused = true; return }
+    w.links[who].down = down.clone()
+    if w.links[who].replica.unconfirmed() is .Some(s) && !(bug is .NeverResend) {
+        let again = s.clone()
+        if bug is .ResendAsNew { again.seq += 1 }
+        w.links[who].up.push(move again)
+    }
+}
+
+/// Everyone is online and no message is on its way.
+priv fn World.is_quiet(w: World) -> bool {
+    for l in w.links { if !l.online || !l.up.is_empty() || !l.down.is_empty() { return false } }
+    true
+}
+
+priv fn World.agrees(w: World) -> bool {
+    for l in w.links {
+        if l.replica.text != w.server.text || l.replica.rev() != w.server.rev() || !l.replica.is_saved() { return false }
+    }
+    true
+}
+
+impl verify.Model<World, Act> for Session {
+    fn init(m: Self, mut out: Vec<World>) { out.push(World.new(m.text, m.edits, m.drops)) }
+
+    fn actions(_m: Self, w: World, mut out: Vec<Act>) {
+        if w.refused { return }
+        for who in 0..w.links.len() {
+            let l = w.links[who].clone()
+            if l.edits > 0 {
+                for at in 0..=l.replica.text.len() { out.push(.Insert { who, at }) }
+                for at in 0..l.replica.text.len() { out.push(.Delete { who, at }) }
+            }
+            if !l.up.is_empty() { out.push(.Serve { who }) }
+            if !l.late.is_empty() { out.push(.ServeLate { who }) }
+            if !l.down.is_empty() { out.push(.Hear { who }) }
+            if l.online && l.drops > 0 { out.push(.Drop { who }) }
+            if !l.online { out.push(.Reconnect { who }) }
+        }
+    }
+
+    fn step(m: Self, w: World, a: Act) -> Option<World> {
+        let n = w.clone()
+        match a {
+            .Insert { who, at } => {
+                let letter = fresh_letter(w, who)
+                n.typed |= letters(letter)
+                n.type(who, at, 0, letter)
+                n.links[who].edits -= 1
+            }
+            .Delete { who, at } => {
+                n.deleted |= letter_at(w, who, at)
+                n.type(who, at, 1, "")
+                n.links[who].edits -= 1
+            }
+            .Serve { who } => { let s = n.links[who].up.remove(0) ?? return .None; n.serve(s) }
+            .ServeLate { who } => { let s = n.links[who].late.remove(0) ?? return .None; n.serve(s) }
+            .Hear { who } => { let _ = n.hear(who) }
+            .Drop { who } => { n.drop(who); n.links[who].drops -= 1 }
+            .Reconnect { who } => n.reconnect(who, m.bug)
+        }
+        .Some(move n)
+    }
+
+    fn check(_m: Self, w: World, mut broken: Vec<verify.FailureId>) {
+        if w.refused { broken.push(verify.FailureId.invariant("sync", .Custom("refused"))) }
+        if has_repeats(w.server.text) { broken.push(verify.FailureId.invariant("sync", .Custom("duplicated"))) }
+        if w.is_quiet() {
+            if !w.agrees() { broken.push(verify.FailureId.invariant("sync", .Custom("diverged"))) }
+            // Gone if and only if somebody deleted it after seeing it.
+            if letters(w.server.text) != w.typed & ~w.deleted { broken.push(verify.FailureId.invariant("sync", .Custom("lost"))) }
+        }
+    }
+}
+
+priv fn explored(name: str, m: Session) -> verify.Proof<Act> {
+    verify.spec<Session, World, Act>(m.clone()).try_explore(.{ name: name.clone(), max_states: .Some(1_500_000) }).verdict
+}
+
+// Budgets only go down, so every session ends. It can only end quiet, because an offline client
+// can always reconnect, so these also prove that every session ends with everyone agreeing.
+
+test "EDIT-1 SYNC-2 every session with one edit and two drops each" {
+    explored("1+1 edits, 2+2 drops", Session { text: "ab", edits: [1, 1], drops: [2, 2] }).assert_proved()
+}
+
+test "EDIT-1 SYNC-2 every session with two edits each and a drop" {
+    explored("2+2 edits, 1+0 drops", Session { text: "a", edits: [2, 2], drops: [1, 0] }).assert_proved()
+}
+
+test "EDIT-1 SYNC-2 every session with three clients and a drop" {
+    explored("1+1+1 edits, 1+0+0 drops", Session { text: "a", edits: [1, 1, 1], drops: [1, 0, 0] }).assert_proved()
+}
+
+test "SYNC-2 every session where one client types three edits across a drop" {
+    explored("3+1 edits, 1+0 drops", Session { text: "a", edits: [3, 1], drops: [1, 0] }).assert_proved()
+}
+
+test "planted sync bugs are caught" {
+    let with = Session { text: "a", edits: [1, 1], drops: [1, 0] }
+    verify.assert_all_break([
+        verify.breaks("never resend", explored("never resend", Session { bug: .NeverResend, ..with.clone() }), .{}),
+        verify.breaks("resend as a new edit", explored("resend as new", Session { bug: .ResendAsNew, ..with.clone() }), .{}),
+        verify.breaks("no catching up", explored("no catching up", Session { bug: .SkipCatchUp, ..with.clone() }), .{}),
+    ])
+}
+
+// Longer sessions than the explorer can cover, with edits of any shape on Unicode text.
+
+priv fn World.settle(mut w: World) {
+    for i in 0..w.links.len() { if !w.links[i].online { w.reconnect(i, .None) } }
+    while !w.is_quiet() && !w.refused {
+        for i in 0..w.links.len() {
+            if !w.links[i].up.is_empty() { w.serve(w.links[i].up.remove(0) ?? return) }
+            if !w.links[i].down.is_empty() { let _ = w.hear(i) }
+        }
+    }
+}
+
+priv fn random_session(mut t: std.Tape, mut seen: verify.ReachTracker) -> bool {
+    let text = draw_text(mut t, 8)
+    let clients = t.uint_span(2, 4)
+    let links: Vec<Link> = []
+    for i in 0..clients { links.push(Link { replica: Replica.new(i + 1, 0, text.clone()), edits: 0, drops: 0 }) }
+    let w = World { server: Document.new(text.clone()), links: move links, typed: 0, deleted: 0 }
+    for _ in 0..t.pick(80) {
+        let who = t.pick(clients)
+        match t.pick(8) {
+            0 | 1 | 2 => {
+                let drawn: Option<Edit> = try draw_edit(mut t, w.links[who].replica.text)
+                let .Some(edit) = drawn else { return false }
+                w.edit(who, edit)
+                let _ = seen.sometimes("typed while waiting", w.links[who].replica.waiting.is_some())
+                let _ = seen.sometimes("typed offline", !w.links[who].online)
+            }
+            3 | 4 => if !w.links[who].up.is_empty() {
+                let s = w.links[who].up.remove(0) ?? return false
+                let _ = seen.sometimes("server merged a stale edit", s.base < w.server.rev())
+                w.serve(s)
+            }
+            5 => if !w.links[who].down.is_empty() {
+                let own = w.links[who].replica.sent.is_some()
+                let show = w.hear(who)
+                let _ = seen.sometimes("client merged around its own edit", own && !show.is_unchanged())
+            }
+            6 => if !w.links[who].late.is_empty() {
+                let s = w.links[who].late.remove(0) ?? return false
+                let rev = w.server.rev()
+                w.serve(s)
+                let _ = seen.sometimes("late copy ignored", w.server.rev() == rev)
+                let _ = seen.sometimes("late copy arrived first", w.server.rev() > rev)
+            }
+            _ => if w.links[who].online { w.drop(who) } else { w.reconnect(who, .None) }
+        }
+    }
+    w.settle()
+    !w.refused && w.agrees()
+}
+
+test "EDIT-1 SYNC-2 long random sessions on Unicode text end in agreement" {
+    let seen = verify.ReachTracker.new()
+    for name in ["typed while waiting", "typed offline", "server merged a stale edit", "client merged around its own edit", "late copy ignored", "late copy arrived first"] {
+        seen.expect(.Sometimes, name)
+    }
+    verify.property(seed: 12, trials: 1500) { mut t => random_session(mut t, mut seen) }
+    seen.assert_all()
+}
+
+priv fn insert_at(len: u64, at: u64, text: str) -> Edit fails { InvalidEdit } {
+    Edit.new(len, [Splice { at, delete: 0, insert: text.clone() }])?
+}
+
+priv fn bad(client: u64, seq: u64, base: u64, edit: Edit) -> Submission { Submission { client, seq, base, edit: edit.clone() } }
+
+priv fn from(rev: u64, client: u64, edit: Edit) -> Accepted { Accepted { rev, client, seq: 1, edit: edit.clone() } }
+
+test "EDIT-2 typing shows at once and only one edit travels at a time" {
+    let r = Replica.new(1, 0, "")
+    assert r.is_saved()
+    let first = r.edit(insert_at(0, 0, "a")?)?
+    assert first == .Some(Submission { client: 1, seq: 1, base: 0, edit: insert_at(0, 0, "a")? })
+    assert r.edit(insert_at(1, 1, "b")?)? == .None
+    assert r.edit(insert_at(2, 2, "c")?)? == .None
+    assert r.text() == "abc" && !r.is_saved()
+
+    let got = r.receive(Accepted { rev: 1, client: 1, seq: 1, edit: insert_at(0, 0, "a")? })?
+    assert got.show.is_unchanged()
+    assert got.send == .Some(Submission { client: 1, seq: 2, base: 1, edit: insert_at(1, 1, "bc")? })
+}
+
+test "EDIT-4 the server rejects bad submissions without changing the file" {
+    let d = Document.new("aé")
+    let ok = insert_at(3, 0, "x")?
+    let _ = d.submit(Submission { client: 1, seq: 1, base: 0, edit: ok.clone() })?
+    let before = d.clone()
+    let max = std.u64.MAX
+    assert (try d.submit(bad(1, 3, 1, insert_at(4, 0, "y")?))) == .Err(.MissingEdit)
+    assert (try d.submit(bad(2, max, 1, insert_at(4, 0, "y")?))) == .Err(.MissingEdit)
+    assert (try d.submit(bad(2, 1, 2, insert_at(4, 0, "y")?))) == .Err(.UnknownRevision)
+    assert (try d.submit(bad(2, 1, max, insert_at(4, 0, "y")?))) == .Err(.UnknownRevision)
+    assert (try d.submit(bad(2, 1, 1, insert_at(9, 0, "y")?))) == .Err(.Invalid(.WrongLength))
+    // Inside the two bytes of "é", both directly and after being moved past revision 1.
+    assert (try d.submit(bad(2, 1, 1, insert_at(4, 3, "y")?))) == .Err(.Invalid(.SplitsCharacter))
+    assert (try d.submit(bad(2, 1, 0, insert_at(3, 2, "y")?))) == .Err(.Invalid(.SplitsCharacter))
+    assert (try d.since(2)) == .Err(.UnknownRevision)
+    assert d == before
+    assert d.submit(bad(1, 1, 0, ok))? == .None
+    assert d == before
+}
+
+test "a client refuses messages that do not continue from its copy" {
+    let r = Replica.new(1, 5, "ab")
+    let before = r.clone()
+    assert (try r.receive(from(5, 2, Edit.unchanged(2)))) == .Err(OutOfSync {})
+    assert (try r.receive(from(7, 2, Edit.unchanged(2)))) == .Err(OutOfSync {})
+    assert (try r.receive(from(6, 1, Edit.unchanged(2)))) == .Err(OutOfSync {})
+    assert (try r.receive(from(6, 2, Edit.unchanged(3)))) == .Err(OutOfSync {})
+    assert r == before
+}
