@@ -1,0 +1,114 @@
+# NoteFlow rewrite plan
+
+NoteFlow is a desktop code editor where people in a room edit the same files at once and chat beside them. Each room has its own URL and password.
+
+## Requirements
+
+Every requirement gets at least one test whose name starts with its ID, so `blood test -k "EDIT-1 "` shows its status.
+**Old** means the old app shows the intent. **New** means the old app got it wrong or left it out.
+
+### Editing
+
+| ID | Requirement | From |
+|---|---|---|
+| EDIT-1 | When everyone's edits have been delivered, all copies of a file are identical | New: old edits were applied at raw positions, so copies could drift apart |
+| EDIT-2 | Typing shows up locally at once, without waiting for the server | Old |
+| EDIT-3 | Simultaneous edits never lose inserted text, unless someone deletes that text after seeing it | New |
+| EDIT-4 | Edits never split a UTF-8 character. The server rejects invalid edits without changing the file | New |
+| EDIT-5 | Someone who joins late gets the current text, including every accepted edit | New: old joiners got the original upload |
+| EDIT-6 | Undo reverts only your own edits | New |
+| EDIT-7 | Your cursor stays with its surrounding text when others edit | New |
+
+### Connection and storage
+
+| ID | Requirement | From |
+|---|---|---|
+| SYNC-1 | The client reconnects by itself and shows whether it is online | Old |
+| SYNC-2 | Edits made while briefly disconnected arrive exactly once after reconnecting | New |
+| SYNC-3 | A connection that stops answering is dropped, and the user count updates | Old |
+| STORE-1 | Rooms, messages and files survive a server restart | Old |
+| STORE-2 | An edit the server has acknowledged survives a crash | New |
+
+### Rooms, files and chat
+
+A room replaces the old app's channel: it holds one set of files and one chat.
+
+| ID | Requirement | From |
+|---|---|---|
+| ROOM-1 | Creating a room takes a name and a password, and gives you a URL to share | New |
+| ROOM-2 | Nobody can see or change anything in a room without its password. A wrong password and a room that doesn't exist get the same answer | New |
+| ROOM-3 | Passwords are stored only as salted Argon2 hashes, never logged, and repeated wrong guesses are slowed down | New |
+| ROOM-4 | Joining a room leaves the previous one and loads its files and messages | Old |
+| ROOM-5 | Members see how many people are in the room | Old: sent by the server, never displayed |
+| FILE-1 | Uploading a file shares it with the room. The size limit is enforced | Old: 50 MB per message |
+| FILE-2 | A file name can never read or write outside its intended folder | New |
+| FILE-3 | You can save a shared file to disk | Old |
+| FILE-4 | Code is highlighted by file type | Old |
+| CHAT-1 | Messages arrive in the same order for everyone, with sender and time. Blank messages are not sent | Old |
+| USER-1 | You pick a non-blank display name when joining; there are no accounts. Two people with the same name still see each other's messages and edits | New: old clients ignored them |
+
+## Design
+
+```
+src/
+  workspace.blood
+  core/     edits, merging, client and server sync logic, messages   (pure, caps: [])
+  server/   WebSockets, rooms, SQLite
+  client/   native window and connection
+```
+
+- **Merging: operational transformation with one server order per file.** The server numbers each accepted edit. Clients adjust their unacknowledged edits around incoming ones. This is simpler than a CRDT because we always have a server, and small enough to model-check.
+- **Sync logic has no I/O.** Client and server sync are plain functions: state and message in, new state and replies out. The tests run the same code that ships.
+- **Each edit carries** a client ID, a sequence number and the revision it was based on. The server uses the first two to ignore resends.
+- **Access:** the server checks the room password before sending anything. Use `wss://` outside your own machine, since passwords cross the network.
+- **Storage:** SQLite through `sql.sqlite`, with an edit log plus snapshots. The server acknowledges an edit only after saving it.
+- **Messages:** JSON through `@derive(std.Json)`, with a protocol version.
+
+## Testing
+
+| Blood feature | What it checks |
+|---|---|
+| Property tests, with shrinking | Merging converges, text survives, UTF-8 stays valid, messages round-trip (EDIT-1, 3, 4) |
+| Differential tests (`verify.compare`) | The fast edit code matches a slow, obvious version |
+| Model checking (`verify.spec`) | Every ordering of 2 clients and a few edits, with lost connections and resends, ends converged (EDIT-1, SYNC-2) |
+| Conformance (`Spec.conform`) | The real sync code behaves like the model |
+| Simulated network (`std.sim.SimHost`) | Several clients with delays and disconnects, repeatable from a seed (SYNC-1 to 3) |
+| Crash sweep (`sim_fs_cut_sweep`) | Power loss at each disk write loses no acknowledged edit (STORE-2) |
+| Swapped services | In-memory database, files and clock for all server tests |
+| Headless UI (`ui.FakeShell`) | Clicks and typing without opening a window |
+| Planted bugs (`verify.breaks`) | The tests fail when we break the merge or sync rules on purpose |
+| `ReachTracker` | Simulations really did hit conflicts, reconnects and resends |
+
+Model checking covers every case only within its small limits. Property and simulation tests sample larger ones.
+
+Write a failing test for the requirement first, then the code. Save the replay token of any random failure as a regression test.
+
+## Phases
+
+Each phase ends with `blood test`, `blood check` and `blood lint` passing.
+
+**0. Prove the risky parts.** Small throwaway experiments, before we depend on them:
+- A native window with `ui` opens under WSL, and `v.editor` handles remote edits, undo and scrolling. Its docs say wheel scrolling inside the editor is not wired up yet.
+- A server WebSocket echo. `http` has a full WebSocket client, but servers only get the upgrade and the frame encoder/decoder, so we must write the connection layer.
+- SQLite runs on the simulated disk, so the crash sweep is possible.
+
+**1. Merging.** `core` edit type: apply, combine, transform. *Done when* EDIT-3 and EDIT-4 pass and planted bugs are caught.
+
+**2. Sync.** Client and server sync logic, the model and conformance. *Done when* EDIT-1, EDIT-2 and SYNC-2 pass in `core`.
+
+**3. Server.** Messages, rooms, storage, WebSockets. *Done when* EDIT-5, SYNC-3, STORE-\*, ROOM-1 to ROOM-4, FILE-1, FILE-2 and CHAT-1 pass on the server, including simulated network and crash tests.
+
+**4. Client.** Screens to create and join a room, files, editor, chat, status. *Done when* the remaining requirements pass headlessly and two real windows can edit one file.
+
+**5. Finish.** Load test, large files, packaging and deployment.
+
+## Decisions
+
+- **Access:** one password per room, plus a display name. No accounts.
+- **Platform:** Linux first, developed on WSL. Windows later.
+- **Annotations:** not in the first version.
+
+Still open, with the default we'll use unless you change it:
+
+- **Other people's cursors:** add after phase 4.
+- **Highlighting:** Blood's `syntax` package does not list HTML, CSS, XML, Markdown, Ruby, Lua or Java, which the old app handled. Plain text for those at first.
