@@ -46,7 +46,8 @@ test "ROOM-2 nothing works without the password" {
         }
         let _ = d.ask(2, .CloseFile { file })
         assert d.take(1) == [] && d.trusted == [1]
-        // Being in another room does not help.
+        // Being in another room does not help, even while the file is open.
+        let _ = opened(d.ask(1, .OpenFile { file }))
         let other = d.create(3)
         let _ = d.ask(3, join(other, "password", "eve"))
         assert refused(d.ask(3, .OpenFile { file }), .NoSuchFile)
@@ -205,5 +206,28 @@ test "ROOM-3 people at one address can all join at once, but not guess faster" {
         assert d.work == work + 5
         let _ = d.take(1)
         assert refused(d.ask(1, join(room, "password", "p1")), .TryLater { seconds: 60 })
+    }
+}
+
+test "SYNC-2 ROOM-2 coming back from far behind brings what was missed, unsaved edits included" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.MemFs, Switch, sql.sqlite.Open("/data/nf.db", .{}), store.Sqlite, Flaky } {
+        let d = desk(2)?
+        let (room, file) = d.set_up(2, "")
+        let (ann, _, _) = opened(d.ask(1, .OpenFile { file }))
+        let _ = d.ask(1, .Submit { file, edit: core.Submission { client: ann, seq: 1, base: 0, edit: insert(0, 0, "a")? } })
+        // Closing the file snapshots it, so opening it again leaves the first edit on disk only.
+        let _ = d.ask(1, .CloseFile { file })
+        let (ann, rev, _) = opened(d.ask(1, .OpenFile { file }))
+        assert rev == 1
+        d.hear(1, .Submit { file, edit: core.Submission { client: ann, seq: 1, base: 1, edit: insert(1, 1, "b")? } })
+        d.hear(2, .ResumeFile { file, client: 77, rev: 0 })
+        d.run()
+        let first = core.Accepted { rev: 1, client: 0, seq: 0, edit: insert(0, 0, "a")? }
+        let second = core.Accepted { rev: 2, client: 0, seq: 0, edit: insert(1, 1, "b")? }
+        assert d.take(2) == [.FileResumed { file }, .Edited { file, edit: first }, .Edited { file, edit: second }]
+        assert store.Store.load_file(room, file, 0)?.text() == "ab"
+        // Ann still hears what Bob types.
+        let typed = core.Submission { client: 77, seq: 1, base: 2, edit: insert(2, 2, "c")? }
+        assert d.ask(2, .Submit { file, edit: typed }).len() == 1 && d.take(1).len() == 2
     }
 }

@@ -138,7 +138,7 @@ priv struct HeadRow { rev: i64, snapshot_rev: i64, snapshot: str }
 @derive(sql.Row)
 priv struct EditRow { rev: i64, client: i64, seq: i64, edit: str }
 
-@derive(sql.Row)
+@derive(Copy, sql.Row)
 priv struct WriterRow { client: i64, seq: i64 }
 
 @derive(sql.Row)

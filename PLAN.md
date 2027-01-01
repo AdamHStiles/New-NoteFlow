@@ -99,24 +99,27 @@ Each phase ends with `blood test`, `blood check` and `blood lint` passing.
 - [WebSocket server](docs/phase0/websocket.md): works on real and simulated networks with a small connection layer of our own.
 - [SQLite](docs/phase0/sqlite.md): works, and the crash sweep catches planted bugs.
 
-**1. Merging. Done.** `src/core/edit.blood`: apply, compose, transform. EDIT-3 passes, and so does EDIT-4's checking of edits; the server must still use it (phase 3).
+**1. Merging. Done.** `src/core/edit.blood`: apply, compose, transform. EDIT-3 passes, and so does EDIT-4's checking of edits; the server uses it too.
 
-**2. Sync. Done.** `src/core/document.blood` (server) and `src/core/replica.blood` (client). EDIT-1, EDIT-2 and SYNC-2 pass in `core`. The model checker runs the real code, so no separate model or conformance test is needed. Left for phase 3:
-- Save an accepted edit before sending it to anyone. If saving fails, reload the file from the database, because the copy in memory is already ahead.
-- The server picks client IDs and checks that each connection uses only its own.
-- The edit log is kept whole. Shortening it must not strand a client that is still catching up.
+**2. Sync. Done.** `src/core/document.blood` (server) and `src/core/replica.blood` (client). EDIT-1, EDIT-2 and SYNC-2 pass in `core`. The model checker runs the real code, so no separate model or conformance test is needed.
 
-**3. Server.** Messages, rooms, storage, WebSockets. *Done when* EDIT-5, SYNC-3, STORE-\*, ROOM-1 to ROOM-4, FILE-1, FILE-2 and CHAT-1 pass on the server, including simulated network and crash tests.
+**3. Server. Done.** `store`, `socket` and `access`, joined in `server`. EDIT-5, SYNC-3, STORE-\*, ROOM-1 to ROOM-4, FILE-1, FILE-2 and CHAT-1 pass on the server. `socket` is tested on the simulated network, the server's decisions in random sessions with drops and failing saves, and the whole server over real sockets. The shared interfaces are `src/core/message.blood` and `src/store/store.blood`.
 
-The shared interfaces are `src/core/message.blood` and `src/store/store.blood`. `store`, `socket` and `access` are built separately, then joined in `server`.
+To run it: `blood build server.main -o ../build/noteflow-server` in `src/`, then `build/noteflow-server --help`.
 
-Choices made here: uploading a file name that already exists in the room is refused, since replacing it would throw away other people's edits. Clients never see each other's IDs, because an ID is what lets a client resume its own edits.
+What the client has to do:
+- Wait for `Joined` before sending anything large. Until then the server refuses messages over 64 KiB.
+- On `TryLater`, wait that many seconds and join again.
+- After a dropped connection: join, `ResumeFile`, and on `FileResumed` send `Replica.unconfirmed()`.
+- Keep files within `MAX_FILE` and free of CR and NUL while typing. The server refuses such edits with `OutOfSync`, and then the copy has to be opened again.
+
+Choices made here: uploading a file name that already exists in the room is refused, since replacing it would throw away other people's edits. Clients never see each other's IDs, because an ID is what lets a client resume its own edits. Opening a file loads only its latest snapshot and the edits since. Older edits stay on disk, for clients that come back from further behind. A room holds at most 200 files.
 
 **4. Client.** In two steps:
 - **4a. Editor package.** Visible rows only, colours, line numbers, cursor, selection, scrolling, clipboard. Before building it, try what phase 0 did not: clipboard access, drag selection, and waking the window when network data arrives (`Window.watch_fd` looks right). *Done when* it has its own tests, README and a small example app that runs without NoteFlow.
 - **4b. The app.** Screens to create and join a room, files, editor, chat, status. *Done when* the remaining requirements pass headlessly and two real windows can edit one file.
 
-**5. Finish.** Load test, large files, packaging and deployment.
+**5. Finish.** Load test, large files, packaging and deployment. Deployment means a reverse proxy for `wss://` with the server run as `--behind-proxy`, which has only been tested without a real proxy.
 
 ## Decisions
 
