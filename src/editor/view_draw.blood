@@ -1,0 +1,327 @@
+/// Laying out the lines on screen and painting them on a grid of character cells.
+namespace editor
+
+const BAR_W: f32 = 12.0
+
+/// Lines longer than this are drawn plain, and not measured in full.
+const LONG_LINE: u64 = 20000
+
+/// Replace any part of it to restyle the editor.
+pub struct Theme {
+    pub background: ui.Color
+    pub current_line: ui.Color
+    pub selection: ui.Color
+    pub caret: ui.Color
+    pub line_number: ui.Color
+    pub current_number: ui.Color
+    pub track: ui.Color
+    pub thumb: ui.Color
+    pub text: ui.Color
+    pub keyword: ui.Color
+    pub string: ui.Color
+    pub comment: ui.Color
+    pub number: ui.Color
+    pub type_name: ui.Color
+    pub function: ui.Color
+    pub constant: ui.Color
+    pub punctuation: ui.Color
+    pub addition: ui.Color
+    pub deletion: ui.Color
+    pub font_size: f32 = 13.0
+}
+
+priv fn rgb(r: u8, g: u8, b: u8) -> ui.Color { ui.Color.srgb(r, g, b, 1.0) }
+
+pub fn Theme.dark() -> Theme {
+    Theme {
+        background: rgb(30, 31, 36), current_line: rgb(42, 44, 52), selection: rgb(52, 84, 130),
+        caret: rgb(240, 240, 240), line_number: rgb(110, 114, 128), current_number: rgb(210, 212, 220),
+        track: rgb(36, 37, 43), thumb: rgb(88, 92, 104), text: rgb(218, 220, 226),
+        keyword: rgb(198, 146, 234), string: rgb(165, 208, 124), comment: rgb(122, 130, 148),
+        number: rgb(240, 166, 110), type_name: rgb(232, 203, 120), function: rgb(110, 172, 245),
+        constant: rgb(240, 130, 150), punctuation: rgb(160, 166, 182), addition: rgb(120, 200, 130),
+        deletion: rgb(236, 120, 120),
+    }
+}
+
+pub fn Theme.light() -> Theme {
+    Theme {
+        background: rgb(252, 252, 250), current_line: rgb(240, 240, 234), selection: rgb(180, 208, 252),
+        caret: rgb(20, 20, 20), line_number: rgb(150, 152, 160), current_number: rgb(40, 42, 50),
+        track: rgb(240, 240, 238), thumb: rgb(188, 190, 196), text: rgb(36, 40, 48),
+        keyword: rgb(136, 40, 170), string: rgb(40, 120, 50), comment: rgb(112, 118, 130),
+        number: rgb(166, 86, 10), type_name: rgb(134, 100, 0), function: rgb(30, 90, 190),
+        constant: rgb(180, 40, 80), punctuation: rgb(90, 96, 112), addition: rgb(20, 130, 60),
+        deletion: rgb(190, 40, 40),
+    }
+}
+
+priv fn Theme.tone(t: Theme, tone: syntax.Tone) -> ui.Color {
+    match tone {
+        .Keyword => t.keyword,
+        .StringLit => t.string,
+        .Comment => t.comment,
+        .Number => t.number,
+        .Type => t.type_name,
+        .Function => t.function,
+        .Constant => t.constant,
+        .Operator | .Punctuation => t.punctuation,
+        .Addition => t.addition,
+        .Deletion => t.deletion,
+        .Plain | .Space | .Property | .Parameter | .Variable | .Info => t.text,
+    }
+}
+
+/// Where things are, in points from the editor's top left.
+@derive(Copy)
+struct Layout {
+    view: Viewport
+    /// Where the text starts, after the line numbers.
+    text_x: f32
+    /// Whole lines and columns that fit. At least one.
+    rows: u64
+    cols: u64
+    total: u64
+    max_top: u64
+}
+
+priv fn whole(x: f32) -> u64 { if x > 0.0 { x.floor().to_u64() } else { 0 } }
+
+priv fn digits(n: u64) -> u64 {
+    let count: u64 = 1
+    let rest = n
+    while rest >= 10 {
+        rest /= 10
+        count += 1
+    }
+    count
+}
+
+fn Layout.of(view: Viewport, total: u64) -> Layout {
+    let text_x = (std.num.max(digits(total), 3) + 2).to_f32() * view.cell_w
+    let rows = std.num.max(whole(view.h / view.line_h), 1)
+    let cols = std.num.max(whole((view.w - text_x - BAR_W) / view.cell_w), 1)
+    Layout { view, text_x, rows, cols, total, max_top: total - std.num.min(total, rows) }
+}
+
+/// The row and column under a point, both from the first on screen. Points outside give the
+/// nearest that shows.
+fn Layout.cell(l: Layout, x: f32, y: f32) -> (u64, u64) {
+    let last = whole((l.view.h - 1.0) / l.view.line_h)
+    let column = whole((x - l.text_x) / l.view.cell_w + 0.5)
+    (std.num.min(whole(y / l.view.line_h), last), std.num.min(column, l.cols))
+}
+
+/// The top and height of the scrollbar's thumb. No thumb when everything fits.
+fn Layout.thumb(l: Layout, top: u64) -> (f32, f32) {
+    if l.max_top == 0 { return (0.0, 0.0) }
+    let len = std.num.min(std.num.max(l.view.h * l.rows.to_f32() / l.total.to_f32(), 24.0), l.view.h)
+    ((l.view.h - len) * std.num.min(top, l.max_top).to_f32() / l.max_top.to_f32(), len)
+}
+
+/// The first line on screen when the thumb's top is at `y`.
+fn Layout.top_for(l: Layout, y: f32) -> u64 {
+    let (_, len) = l.thumb(0)
+    let room = l.view.h - len
+    if l.max_top == 0 || room <= 0.0 { return 0 }
+    let part = std.num.clamp(y / room, 0.0, 1.0)
+    std.num.min(whole(part * l.max_top.to_f32() + 0.5), l.max_top)
+}
+
+@derive(Copy, Eq, Show)
+enum Fill { CurrentLine, Selection, Caret, Track, Thumb }
+
+@derive(Copy, Eq, Show)
+enum Ink { Number, CurrentNumber, Code { tone: syntax.Tone } }
+
+@derive(Copy)
+struct Block { x: f32, y: f32, w: f32, h: f32, fill: Fill }
+
+/// A run of text starting in a cell.
+struct Run {
+    x: f32
+    y: f32
+    cells: u64
+    text: str
+    ink: Ink
+}
+
+/// Everything to paint, back to front.
+struct Frame {
+    blocks: Vec<Block> = []
+    runs: Vec<Run> = []
+}
+
+/// The column of `at` on `line`, or `limit` when it is further right than that.
+priv fn Editor.column_up_to(e: Editor, line: u64, at: u64, limit: u64) -> u64 {
+    if at > e.at_column(line, limit) { limit } else { std.num.min(e.column_of(at), limit) }
+}
+
+fn Pane.frame(p: Pane, view: Viewport) -> Frame {
+    let e = p.editor
+    let layout = Layout.of(view, e.line_count())
+    let frame = Frame {}
+    let top = std.num.min(p.top, e.line_count() - 1)
+    let end = std.num.min(top + whole(view.h / view.line_h) + 1, e.line_count())
+    let (from, to) = e.selection()
+    let current = e.line_of(e.caret())
+    let right = p.left + layout.cols
+    for line in top..end {
+        let y = (line - top).to_f32() * view.line_h
+        let (start, stop) = e.line_range(line)
+        if line == current {
+            frame.blocks.push(Block { x: 0.0, y, w: view.w, h: view.line_h, fill: .CurrentLine })
+        }
+        if from < to && from <= stop && to > start {
+            let a = if from <= start { 0 } else { e.column_up_to(line, from, right) }
+            // A selected line break shows as one more cell.
+            let b = if to > stop { e.column_up_to(line, stop, right) + 1 } else { e.column_up_to(line, to, right) }
+            let a = std.num.max(a, p.left)
+            let b = std.num.min(b, right)
+            if b > a {
+                let x = layout.text_x + (a - p.left).to_f32() * view.cell_w
+                frame.blocks.push(Block { x, y, w: (b - a).to_f32() * view.cell_w, h: view.line_h, fill: .Selection })
+            }
+        }
+        let number = "${line + 1}"
+        let cells = number.len()
+        frame.runs.push(Run {
+            x: layout.text_x - (cells + 1).to_f32() * view.cell_w, y, cells, text: move number,
+            ink: if line == current { .CurrentNumber } else { .Number },
+        })
+        p.line_runs(line, y, layout, mut frame.runs)
+    }
+    if p.focused && current >= top && current < end {
+        let column = e.column_up_to(current, e.caret(), right + 1)
+        if column >= p.left && column <= right {
+            let x = layout.text_x + (column - p.left).to_f32() * view.cell_w
+            let y = (current - top).to_f32() * view.line_h
+            frame.blocks.push(Block { x, y, w: 2.0, h: view.line_h, fill: .Caret })
+        }
+    }
+    frame.blocks.push(Block { x: view.w - BAR_W, y: 0.0, w: BAR_W, h: view.h, fill: .Track })
+    let (at, len) = layout.thumb(top)
+    if len > 0.0 { frame.blocks.push(Block { x: view.w - BAR_W, y: at, w: BAR_W, h: len, fill: .Thumb }) }
+    frame
+}
+
+/// The visible part of one line. ASCII goes in runs of one colour; every other character is
+/// placed on its own cell, so a wide or missing glyph cannot shift what follows it.
+priv fn Pane.line_runs(p: Pane, line: u64, y: f32, layout: Layout, mut out: Vec<Run>) {
+    let e = p.editor
+    let (start, stop) = e.line_range(line)
+    let right = p.left + layout.cols
+    let spans: Vec<Span> = if stop - start > LONG_LINE { [] } else { e.spans(line) }
+    let span: u64 = 0
+    let at = e.at_column(line, p.left)
+    let column = e.column_of(at)
+    let text = ""
+    let first: u64 = 0
+    let cells: u64 = 0
+    let ink: syntax.Tone = .Plain
+    // The run holds a character that may not be one cell wide, so nothing can follow it.
+    let alone = false
+    while at < stop && column < right {
+        let (next, after) = e.step(at, column)
+        let width = after - column
+        while span < spans.len() && spans[span].to <= at - start { span += 1 }
+        let tone: syntax.Tone = if span < spans.len() { spans[span].tone } else { .Plain }
+        let byte = e.text().byte(at)
+        let shows = column >= p.left && after <= right && byte > ' ' && byte != 0x7F
+        let plain = byte >= ' ' && byte < 0x7F
+        // A mark that takes no cell stays with the character under it.
+        let joins = width == 0 && !text.is_empty()
+        if !joins && (!shows && byte != ' ' || !plain || alone || tone != ink) {
+            push_run(mut out, mut text, layout, y, first, cells, ink)
+            cells = 0
+        }
+        if joins {
+            text.push(e.text()[at..next])
+            push_run(mut out, mut text, layout, y, first, cells, ink)
+            cells = 0
+        } else if shows || byte == ' ' && !text.is_empty() {
+            if text.is_empty() {
+                first = column - p.left
+                ink = tone
+                alone = !plain
+            }
+            text.push(e.text()[at..next])
+            cells += width
+        }
+        at = next
+        column = after
+    }
+    push_run(mut out, mut text, layout, y, first, cells, ink)
+}
+
+priv fn push_run(mut out: Vec<Run>, mut text: str, layout: Layout, y: f32, first: u64, cells: u64, tone: syntax.Tone) {
+    if text.is_empty() { return }
+    let x = layout.text_x + first.to_f32() * layout.view.cell_w
+    out.push(Run { x, y, cells, text: text.clone(), ink: .Code { tone } })
+    text = ""
+}
+
+/// Draws the editor, filling the space it is given. `wrap` turns its messages into the app's,
+/// and `key` tells panes apart.
+pub fn Pane.draw<M: std.Clone>(p: Pane, mut v: ui.View<M>, key: str, label: str, theme: Theme, wrap: |move Msg| -> M) {
+    let font = ui.Font.sized(theme.font_size, ui.FACE_MONO)
+    let sample = "00000000000000000000000000000000"
+    let cell_w = v.measure_text(sample, font) / sample.len().to_f32()
+    let line_h = (theme.font_size * 1.4).floor() + 1.0
+    let window_w = v.width()
+    let window_h = v.height()
+    // The node's size is only known from events. Until then, and across window resizes, guess
+    // from the window's.
+    let (w, h) = match p.view {
+        .Some(last) => (last.w + window_w - last.window_w, last.h + window_h - last.window_h),
+        .None => (window_w, window_h),
+    }
+    let frame = p.frame(Viewport { w, h, cell_w, line_h, window_w, window_h })
+    let box = v.style(ui.Style { bg: .Some(theme.background), clip_children: true })
+    v.col(key, ui.Box { w: .Fill, h: .Fill, style: box }) { mut v =>
+        for b in frame.blocks {
+            let color = match b.fill {
+                .CurrentLine => theme.current_line,
+                .Selection => theme.selection,
+                .Caret => theme.caret,
+                .Track => theme.track,
+                .Thumb => theme.thumb,
+            }
+            // The scrollbar holds to the right edge, whatever the width turns out to be.
+            let bar = b.fill is .Track | .Thumb
+            let at = ui.Rect { x: if bar { 0.0 } else { b.x }, y: b.y, w: b.w, h: b.h }
+            let _ = v.paint_rect(ui.PaintRect { at, fill: color, pin_x: if bar { .End } else { .Start } })
+        }
+        for r in frame.runs {
+            let color = match r.ink {
+                .Number => theme.line_number,
+                .CurrentNumber => theme.current_number,
+                .Code { tone } => theme.tone(tone),
+            }
+            let at = ui.Rect { x: r.x, y: r.y, w: (r.cells + 2).to_f32() * cell_w, h: line_h }
+            let _ = v.paint_text(r.text, ui.PaintText { at, color, font })
+        }
+    }
+    let dragging = !(p.drag is .None)
+    let held: Held = Held { dragging, leaving: p.leaving }
+    let seen = p.view
+    v.on_input() { move e =>
+        let (w, h) = (e.rect.w, e.rect.h)
+        let resized = match seen {
+            .Some(last) => last.w != w || last.h != h,
+            .None => true,
+        }
+        if wants(held, e.kind, e.mods, resized) {
+            let view = Viewport { w, h, cell_w, line_h, window_w, window_h }
+            .Send(wrap(.Input { kind: e.kind.clone(), x: e.x, y: e.y, mods: e.mods, view }))
+        } else {
+            .Pass
+        }
+    }
+    v.cursor(.Text)
+    v.describe_label(label)
+    let line = p.editor.line_of(p.editor.caret())
+    let (from, to) = p.editor.line_range(line)
+    let shown = p.editor.text()[from..p.editor.text().floor_char_boundary(std.num.min(to, from + 200))]
+    v.describe(0, "line ${line + 1}: $shown")
+}

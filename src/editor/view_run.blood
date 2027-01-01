@@ -1,0 +1,73 @@
+/// A one-window loop like `ui.app.run`, which also gives `on` the window's clipboard.
+namespace editor
+
+/// `watch` declares what else wakes the window, such as `sh.fd(socket, msg)`. Returns 0, or 2
+/// when the window could not open.
+pub fn run<S, Msg: std.Clone + std.Storable>(
+    title: str,
+    w: f32,
+    h: f32,
+    move state: S,
+    draw: |S, mut ui.View<Msg>| -> (),
+    on: |mut S, move Msg, mut ui.Cmds<Msg>, mut Clipboard| -> (),
+    watch: |S, mut ui.app.Shell<ui.app.Main, Msg>| -> (),
+) -> u8 from {} needs { ui.WindowHost } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let s = move state
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+
+    while !r.should_exit() {
+        clean = false
+        r.sh.clear()
+        r.sh.window(ui.app.MAIN, title, w, h)
+        watch(s, mut r.sh)
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(ui.app.MAIN) {
+                clean = true
+                return 2u8
+            }
+            opened = true
+        }
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.check_quit_after_step() {
+                        clean = true
+                        return 0u8
+                    }
+                    let quit = r.maybe_queue_quit()
+                    if !(quit is .Done) {
+                        pump = move quit
+                        continue
+                    }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                },
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        draw(s, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                },
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    let clip = Clipboard.new(r.window_handle(ui.app.MAIN))
+                    on(mut s, move msg, mut sink, mut clip)
+                    pump = r.end_on_any(slot, move sink)
+                },
+                .ShellChange { .. } => pump = .Done,
+            }
+        }
+        clean = true
+    }
+    0u8
+}
