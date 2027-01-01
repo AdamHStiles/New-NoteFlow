@@ -179,11 +179,16 @@ test "a refused batch changes nothing" {
     verify.property(seed: 4, trials: 500) { mut t =>
         let text = draw_text(mut t, 12)
         let changes = draw_changes(mut t, text)
-        let bad = match t.pick(5) {
+        // Starts and then ends inside a character, put after everything else.
+        text.push("日x")
+        let cut = text.len() - 4
+        let bad = match t.pick(7) {
             0 => Change { at: text.len() + 1 + t.pick(3), delete: 0, insert: "x" },
             1 => Change { at: text.len(), delete: 1 + t.pick(3), insert: "" },
             2 => Change { at: t.pick(text.len() + 1), delete: std.u64.MAX - t.pick(3), insert: "" },
             3 => Change { at: text.len(), delete: 0, insert: "a\r" },
+            4 => Change { at: cut + 1 + t.pick(2), delete: 0, insert: "x" },
+            5 => Change { at: cut, delete: 1 + t.pick(2), insert: "" },
             _ => Change { at: std.u64.MAX, delete: std.u64.MAX, insert: "" },
         }
         changes.push(move bad)

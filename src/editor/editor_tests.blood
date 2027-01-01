@@ -353,6 +353,8 @@ test "a bad change is refused and nothing happens" {
         [change(1, 0, ""), change(0, 0, "x")],
         [change(0, 0, "x"), change(3, 0, "y")],
         [change(0, 3, "")],
+        [change(3, 1, "")],
+        [change(3, 0, "x")],
         [change(0, 0, "a\rb")],
         [change(0, 0, "a\r\n")],
         [change(0, 0, "\0")],
