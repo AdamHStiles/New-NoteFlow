@@ -1,0 +1,7 @@
+Package {
+    name: "store"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Random, .Stdio]
+    test_caps: [.Env, .Scheduler]
+    deps: [Dep { name: "core", caps: [] }, Dep { name: "sql", source: .Blood, caps: [.Clock] }, Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }]
+}

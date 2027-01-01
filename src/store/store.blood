@@ -1,0 +1,43 @@
+/// Keeps rooms, files, edits and messages. This is the whole interface the server sees.
+namespace store
+
+pub struct Room {
+    /// The unguessable last part of the room's URL.
+    pub id: str
+    pub name: str
+    pub password_hash: str
+}
+
+pub enum Error {
+    /// A room ID, or a file name within its room, is already in use.
+    Taken
+    NoSuchRoom
+    NoSuchFile
+    /// Stored edits do not fit together.
+    Corrupt
+    /// The database failed. What was being saved was not saved as far as anyone may be told.
+    Database { detail: str }
+}
+
+pub service Store {
+    fn create_room(room: Room) -> () fails { Error };
+    fn room(id: str) -> Option<Room> fails { Error };
+
+    fn add_file(room: str, name: str, text: str) -> core.FileInfo fails { Error };
+    /// In the order they were added.
+    fn files(room: str) -> Vec<core.FileInfo> fails { Error };
+    /// The file with every edit ever saved.
+    fn load_file(room: str, file: u64) -> core.Document fails { Error };
+    /// Saves edits, which may be to several files, all or nothing. Once this returns they
+    /// survive a crash, so only then may anyone be told about them.
+    fn save_edits(edits: Vec<FileEdit>) -> () fails { Error };
+    /// Remembers a file's text at a revision already saved, so loading has less to replay.
+    fn save_snapshot(file: u64, rev: u64, text: str) -> () fails { Error };
+
+    /// Saves a message and gives it the room's next ID.
+    fn add_message(room: str, sender: str, text: str, at_ms: i64) -> core.Message fails { Error };
+    /// The latest `limit` messages, oldest first.
+    fn messages(room: str, limit: u64) -> Vec<core.Message> fails { Error };
+}
+
+pub struct FileEdit { pub file: u64, pub edit: core.Accepted }

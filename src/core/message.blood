@@ -1,0 +1,77 @@
+/// Everything the client and server say to each other, one JSON text message at a time.
+namespace core
+
+pub const PROTOCOL: u32 = 1
+
+/// Largest file, in bytes of UTF-8.
+pub const MAX_FILE: u64 = 5_000_000
+
+// No `Show`, so a request can never be logged with its password by accident.
+@derive(Eq, std.Json)
+pub enum Request {
+    CreateRoom { protocol: u32, name: str, password: str }
+    /// Must succeed before any request below. Joining again leaves the previous room.
+    JoinRoom { protocol: u32, room: str, password: str, name: str }
+    Chat { text: str }
+    AddFile { name: str, text: str }
+    /// Starts a fresh copy of a file.
+    OpenFile { file: u64 }
+    /// Carries on with a copy from an earlier connection, which has everything up to `rev`.
+    ResumeFile { file: u64, client: u64, rev: u64 }
+    CloseFile { file: u64 }
+    Submit { file: u64, edit: Submission }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum Notice {
+    /// `room` is the last part of the room's URL.
+    RoomCreated { room: str }
+    Joined { name: str, people: u64, files: Vec<FileInfo>, messages: Vec<Message> }
+    People { count: u64 }
+    /// Also sent to the author, so that everyone sees the same order.
+    Chatted { message: Message }
+    FileAdded { file: FileInfo }
+    FileOpened { file: u64, client: u64, rev: u64, text: str }
+    /// Answers `ResumeFile`. Every edit after the client's `rev` follows as `Edited`.
+    FileResumed { file: u64 }
+    Edited { file: u64, edit: Accepted }
+    Refused { why: Refusal }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FileInfo { pub id: u64, pub name: str }
+
+@derive(Eq, Show, std.Json)
+pub struct Message {
+    /// Increases with every message in a room.
+    pub id: u64
+    pub sender: str
+    pub text: str
+    /// When the server received it, in milliseconds since 1970.
+    pub at_ms: i64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Refusal {
+    /// The client and server speak different versions.
+    Protocol
+    /// Deliberately the same answer for both.
+    WrongRoomOrPassword
+    TryLater { seconds: u64 }
+    /// Join a room first.
+    NotInRoom
+    BadRoomName
+    BadPassword
+    BadDisplayName
+    BadFileName
+    FileNameTaken
+    FileTooLarge
+    /// Files must be UTF-8 text with LF line endings.
+    NotText
+    BadMessage
+    NoSuchFile
+    /// The server cannot continue this copy of the file. Open it again.
+    OutOfSync { file: u64 }
+    /// The server could not save. Nothing was accepted.
+    ServerTrouble
+}

@@ -2,7 +2,7 @@
 namespace core
 
 /// An edit on its way to the server.
-@derive(Eq, Hash, Show)
+@derive(Eq, Hash, Show, std.Json)
 pub struct Submission {
     pub client: u64
     /// Counts a client's edits from 1, so a resent edit can be recognised.
@@ -13,7 +13,7 @@ pub struct Submission {
 }
 
 /// An edit in its final place: it turns revision `rev - 1` into `rev`.
-@derive(Eq, Hash, Show)
+@derive(Eq, Hash, Show, std.Json)
 pub struct Accepted {
     pub rev: u64
     pub client: u64
@@ -31,6 +31,10 @@ pub enum Rejected {
     Invalid(InvalidEdit)
 }
 
+/// Stored edits that do not fit together.
+@derive(Copy, Eq, Show)
+pub struct Corrupt {}
+
 @derive(Eq)
 pub struct Document {
     priv text: str
@@ -41,6 +45,22 @@ pub struct Document {
 }
 
 pub fn Document.new(move text: str) -> Document { Document { text: move text, log: [], latest: Map.new() } }
+
+/// Rebuilds a document from storage: its text at some revision, and every edit ever accepted.
+/// Only edits after that revision are applied again. Fails if the log has a gap or does not fit.
+pub fn Document.restore(move text: str, text_rev: u64, move log: Vec<Accepted>) -> Document fails { Corrupt } {
+    if text_rev > log.len() { fail Corrupt {} }
+    let latest: Map<u64, u64> = Map.new()
+    for i in 0..log.len() {
+        if log[i].rev != i + 1 || log[i].seq != (latest.get(log[i].client) ?? 0) + 1 { fail Corrupt {} }
+        latest.insert(log[i].client, log[i].seq)
+        if i >= text_rev {
+            let next: Option<str> = try log[i].edit.apply(text)
+            text = next ?? fail Corrupt {}
+        }
+    }
+    Document { text: move text, log: move log, latest: move latest }
+}
 
 pub fn Document.text(d: Document) -> view str from { d } { d.text }
 
@@ -74,4 +94,11 @@ priv fn Document.rebase(d: Document, s: Submission) -> (Edit, str) fails { Inval
 pub fn Document.since(d: Document, rev: u64) -> Vec<Accepted> fails { Rejected } {
     if rev > d.rev() { fail .UnknownRevision }
     d.log.slice(rev, d.rev())
+}
+
+/// What `client` may see of this edit. A client ID is the secret that lets a client resume its
+/// unconfirmed edit, so other people's are blanked out.
+pub fn Accepted.seen_by(a: Accepted, client: u64) -> Accepted {
+    if a.client == client { return a.clone() }
+    Accepted { rev: a.rev, client: 0, seq: 0, edit: a.edit.clone() }
 }

@@ -53,7 +53,10 @@ A room replaces the old app's channel: it holds one set of files and one chat.
 src/
   workspace.blood
   core/     edits, merging, client and server sync logic, messages   (pure, caps: [])
-  server/   WebSocket event loop, rooms, SQLite
+  store/    rooms, files, edits and messages in SQLite
+  socket/   WebSocket event loop, knows nothing about NoteFlow
+  access/   password hashing, room IDs, slowing down guesses
+  server/   joins the three together
   editor/   reusable code editor for Blood's `ui`, knows nothing about NoteFlow
   client/   native window and connection, uses `core` and `editor`
 ```
@@ -104,6 +107,10 @@ Each phase ends with `blood test`, `blood check` and `blood lint` passing.
 - The edit log is kept whole. Shortening it must not strand a client that is still catching up.
 
 **3. Server.** Messages, rooms, storage, WebSockets. *Done when* EDIT-5, SYNC-3, STORE-\*, ROOM-1 to ROOM-4, FILE-1, FILE-2 and CHAT-1 pass on the server, including simulated network and crash tests.
+
+The shared interfaces are `src/core/message.blood` and `src/store/store.blood`. `store`, `socket` and `access` are built separately, then joined in `server`.
+
+Choices made here: uploading a file name that already exists in the room is refused, since replacing it would throw away other people's edits. Clients never see each other's IDs, because an ID is what lets a client resume its own edits.
 
 **4. Client.** In two steps:
 - **4a. Editor package.** Visible rows only, colours, line numbers, cursor, selection, scrolling, clipboard. Before building it, try what phase 0 did not: clipboard access, drag selection, and waking the window when network data arrives (`Window.watch_fd` looks right). *Done when* it has its own tests, README and a small example app that runs without NoteFlow.

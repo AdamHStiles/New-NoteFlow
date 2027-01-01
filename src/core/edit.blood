@@ -3,7 +3,7 @@
 namespace core
 
 /// Inserts `insert` at byte `at`, then deletes the `delete` bytes that followed it.
-@derive(Eq, Hash, Show)
+@derive(Eq, Hash, Show, std.Json)
 pub struct Splice {
     pub at: u64
     pub delete: u64
@@ -47,6 +47,26 @@ pub fn Edit.new(before: u64, splices: Vec<Splice>) -> Edit fails { InvalidEdit }
         end = s.at + s.delete
     }
     out
+}
+
+@derive(std.Json)
+priv struct RawEdit { before: u64, splices: Vec<Splice> }
+
+/// Reading goes through `Edit.new`, so an `Edit` from the network is as sound as any other.
+impl std.Json for Edit {
+    fn to_json(e: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(RawEdit { before: e.before, splices: e.splices.clone() }, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Edit fails { std.json.Bad } { Edit.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Edit fails { std.json.Bad } {
+        let start = at
+        let raw: RawEdit = std.Json.from_json_at(bytes, mut at, depth)?
+        let edit: Option<Edit> = try Edit.new(raw.before, raw.splices)
+        edit ?? fail std.json.Bad { at: start, field: .Some("splices"), expected: "a valid edit", found: .Open }
+    }
+    fn absent() -> Edit fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "an edit", found: .Missing }
+    }
 }
 
 /// The edit that leaves a text of `before` bytes as it is.

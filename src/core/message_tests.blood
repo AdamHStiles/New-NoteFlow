@@ -1,0 +1,62 @@
+namespace core
+
+priv fn reads_edit(json: str) -> bool { (try std.json.decode<Edit>(json)).is_ok() }
+
+test "EDIT-4 an edit from the network is checked like any other" {
+    assert reads_edit(r#"{"before":3,"splices":[{"at":1,"delete":1,"insert":"x"}]}"#)
+    assert !reads_edit(r#"{"before":3,"splices":[{"at":4,"delete":0,"insert":"x"}]}"#)
+    assert !reads_edit(r#"{"before":3,"splices":[{"at":1,"delete":18446744073709551615,"insert":""}]}"#)
+    assert !reads_edit(r#"{"before":3,"splices":[{"at":2,"delete":1,"insert":""},{"at":0,"delete":1,"insert":""}]}"#)
+    assert !reads_edit(r#"{"before":3}"#)
+}
+
+test "random edits and messages survive JSON" {
+    verify.property(seed: 21, trials: 1000) { mut t => round_trips(mut t) ?? false }
+}
+
+priv fn round_trips(mut t: std.Tape) -> bool fails { InvalidEdit, std.json.Bad } {
+    let text = draw_text(mut t, 12)
+    let edit = draw_edit(mut t, text)?
+    let sent = Request.Submit { file: t.pick_any(), edit: Submission { client: t.pick_any(), seq: t.pick_any(), base: t.pick_any(), edit: edit.clone() } }
+    let heard = Notice.Edited { file: 1, edit: Accepted { rev: 2, client: t.pick_any(), seq: 3, edit } }
+    let said = Notice.Chatted { message: Message { id: 1, sender: draw_text(mut t, 5), text: t.utf8(40), at_ms: 5 } }
+    std.json.decode<Request>(std.json.encode(sent))? == sent
+        && std.json.decode<Notice>(std.json.encode(heard))? == heard
+        && std.json.decode<Notice>(std.json.encode(said))? == said
+}
+
+test "STORE-1 a document restored from any snapshot is the same document" {
+    verify.property(seed: 22, trials: 500) { mut t => restores(mut t) ?? false }
+}
+
+priv fn restores(mut t: std.Tape) -> bool fails { InvalidEdit, Rejected, Corrupt } {
+    let start = draw_text(mut t, 8)
+    let d = Document.new(start.clone())
+    let texts: Vec<str> = [start]
+    let seqs: Vec<u64> = [0, 0]
+    for _ in 0..t.pick(8) {
+        let who = t.pick(2)
+        seqs[who] += 1
+        let _ = d.submit(Submission { client: who + 1, seq: seqs[who], base: d.rev(), edit: draw_edit(mut t, d.text())? })?
+        texts.push(d.text().to_owned())
+    }
+    let rev = t.pick(texts.len())
+    Document.restore(texts[rev].clone(), rev, d.since(0)?)? == d
+}
+
+test "a damaged log is refused" {
+    let d = Document.new("ab")
+    for seq in 1..=3 { let _ = d.submit(Submission { client: 1, seq, base: seq - 1, edit: insert_at(1 + seq, 0, "x")? })? }
+    let log = d.since(0)?
+    assert (try Document.restore("ab", 0, log.clone())).is_ok()
+    assert (try Document.restore("ab", 4, log.clone())).is_err()
+    assert (try Document.restore("abc", 0, log.clone())).is_err()
+    assert (try Document.restore("ab", 0, [log[0].clone(), log[2].clone()])).is_err()
+    assert (try Document.restore("ab", 0, [log[0].clone(), log[0].clone()])).is_err()
+}
+
+test "other people's client IDs are hidden" {
+    let a = Accepted { rev: 1, client: 7, seq: 4, edit: Edit.unchanged(0) }
+    assert a.seen_by(7) == a
+    assert a.seen_by(8) == Accepted { rev: 1, client: 0, seq: 0, edit: Edit.unchanged(0) }
+}
