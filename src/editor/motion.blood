@@ -1,0 +1,146 @@
+/// Where things are on a line: characters as a person sees them, screen columns and words. Only
+/// the line in question is ever read, so the size of the text does not matter.
+namespace editor
+
+/// The column a byte position is drawn at, counting tab stops and double-width characters.
+pub fn Editor.column_of(e: Editor, at: u64) -> u64 {
+    let end = e.text.floor_char_boundary(std.num.min(at, e.text.len()))
+    let (from, to) = e.line_range(e.line_of(end))
+    let line = e.text[from..to]
+    let i: u64 = 0
+    let column: u64 = 0
+    while i < end - from {
+        let next = std.text.next_grapheme(line, i)
+        // A position inside a character has that character's column.
+        if next > end - from { break }
+        column += e.cells(line[i..next], column)
+        i = next
+    }
+    column
+}
+
+/// The character edge on a line nearest to a column, never past the end of the line.
+pub fn Editor.at_column(e: Editor, line: u64, column: u64) -> u64 requires line < e.line_count() {
+    let (from, to) = e.line_range(line)
+    let text = e.text[from..to]
+    let i: u64 = 0
+    let here: u64 = 0
+    while i < text.len() && here < column {
+        let next = std.text.next_grapheme(text, i)
+        let after = here + e.cells(text[i..next], here)
+        if column < after { return from + if column - here <= after - column { i } else { next } }
+        here = after
+        i = next
+    }
+    from + i
+}
+
+fn Editor.tab_width(e: Editor) -> u64 { std.num.max(e.options.tab_width, 1) }
+
+/// Columns taken by the character `g` when it starts at `column`.
+fn Editor.cells(e: Editor, g: str, column: u64) -> u64 {
+    if g == "\t" { e.tab_width() - column % e.tab_width() } else { std.text.grapheme_width(g) }
+}
+
+/// The edge of the character after `at`. Changes made elsewhere can leave `at` inside a
+/// character, and then this is the end of that one.
+priv fn right_of(line: str, at: u64) -> u64 requires at < line.len() {
+    if at > 0 {
+        let end = std.text.next_grapheme(line, std.text.prev_grapheme(line, at))
+        if end > at { return end }
+    }
+    std.text.next_grapheme(line, at)
+}
+
+@derive(Copy, Eq)
+priv enum Class { Space, Word, Punctuation }
+
+/// The kind of the character that holds byte `at`.
+priv fn class_at(line: str, at: u64) -> Class requires at < line.len() {
+    let start = std.text.prev_grapheme(line, right_of(line, at))
+    let c = std.text.decode_char(line, start).c
+    if std.text.is_whitespace(c) {
+        .Space
+    } else if c == '_' || std.text.is_alphanumeric(c) {
+        .Word
+    } else {
+        .Punctuation
+    }
+}
+
+/// The end of the next word on the line.
+priv fn word_right(line: str, at: u64) -> u64 {
+    let i = at
+    while i < line.len() && class_at(line, i) == .Space { i = right_of(line, i) }
+    if i == line.len() { return i }
+    let class = class_at(line, i)
+    while i < line.len() && class_at(line, i) == class { i = right_of(line, i) }
+    i
+}
+
+/// The start of the previous word on the line.
+priv fn word_left(line: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && class_at(line, std.text.prev_grapheme(line, i)) == .Space { i = std.text.prev_grapheme(line, i) }
+    if i == 0 { return i }
+    let class = class_at(line, std.text.prev_grapheme(line, i))
+    while i > 0 && class_at(line, std.text.prev_grapheme(line, i)) == class { i = std.text.prev_grapheme(line, i) }
+    i
+}
+
+/// The run of one kind of character at `at`. Just after a word, that word is meant.
+fn Editor.word_at(e: Editor, at: u64) -> (u64, u64) {
+    let (from, to) = e.line_range(e.line_of(at))
+    let line = e.text[from..to]
+    if line.is_empty() { return (from, from) }
+    let i = at - from
+    if i == line.len() || (i > 0 && class_at(line, i) == .Space && class_at(line, std.text.prev_grapheme(line, i)) != .Space) {
+        i = std.text.prev_grapheme(line, i)
+    }
+    let class = class_at(line, i)
+    let start = right_of(line, i)
+    let end = start
+    start = std.text.prev_grapheme(line, start)
+    while start > 0 && class_at(line, std.text.prev_grapheme(line, start)) == class { start = std.text.prev_grapheme(line, start) }
+    while end < line.len() && class_at(line, end) == class { end = right_of(line, end) }
+    (from + start, from + end)
+}
+
+/// Where a motion from `at` ends up. `column` is the one that up and down aim for.
+fn Editor.motion_end(e: Editor, to: Motion, at: u64, column: u64) -> u64 {
+    let line = e.line_of(at)
+    let (from, end) = e.line_range(line)
+    let text = e.text[from..end]
+    match to {
+        .Left => if at > from { from + std.text.prev_grapheme(text, at - from) } else { at - std.num.min(at, 1) },
+        .Right => if at < end { from + right_of(text, at - from) } else { std.num.min(at + 1, e.text.len()) },
+        .WordLeft => if at > from { from + word_left(text, at - from) } else { at - std.num.min(at, 1) },
+        .WordRight => if at < end { from + word_right(text, at - from) } else { std.num.min(at + 1, e.text.len()) },
+        .Up => e.lines_up(at, 1, column),
+        .Down => e.lines_down(at, 1, column),
+        .LinesUp { count } => e.lines_up(at, count, column),
+        .LinesDown { count } => e.lines_down(at, count, column),
+        .LineStart => {
+            let first = from + std.text.skip_bytes(text, 0) { b => b == ' ' || b == '\t' }
+            if first == end || at == first { from } else { first }
+        },
+        .LineEnd => end,
+        .TextStart => 0,
+        .TextEnd => e.text.len(),
+    }
+}
+
+priv fn Editor.lines_up(e: Editor, at: u64, count: u64, column: u64) -> u64 {
+    let line = e.line_of(at)
+    if count == 0 { return at }
+    if line == 0 { return 0 }
+    e.at_column(line - std.num.min(count, line), column)
+}
+
+priv fn Editor.lines_down(e: Editor, at: u64, count: u64, column: u64) -> u64 {
+    let line = e.line_of(at)
+    let last = e.line_count() - 1
+    if count == 0 { return at }
+    if line == last { return e.text.len() }
+    e.at_column(line + std.num.min(count, last - line), column)
+}

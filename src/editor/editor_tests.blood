@@ -1,0 +1,426 @@
+namespace editor
+
+// In these tests `|` marks the cursor and `^` the other end of a selection.
+
+priv fn ed_with(marked: str, move options: Options) -> Editor {
+    let text = marked.replace("|", "").replace("^", "")
+    let bare = marked.replace("^", "")
+    let caret = bare.find("|") ?? 0
+    let other = marked.replace("|", "")
+    let anchor = other.find("^") ?? caret
+    let e = Editor.new(text, move options)
+    let _ = e.run(.PlaceCaret { at: anchor, select: false })
+    let _ = e.run(.PlaceCaret { at: caret, select: true })
+    e
+}
+
+priv fn ed(marked: str) -> Editor { ed_with(marked, Options {}) }
+
+priv fn show(e: Editor) -> str {
+    let (from, to) = e.selection()
+    let text = e.text()
+    let out = ""
+    out.push(text[0..from])
+    if from != to { out.push(if e.caret() == from { "|" } else { "^" }) }
+    out.push(text[from..to])
+    out.push(if from != to && e.caret() == from { "^" } else { "|" })
+    out.push(text[to..text.len()])
+    out
+}
+
+priv fn spliced(text: str, c: Change) -> str {
+    let out = text[0..c.at].clone()
+    out.push(c.insert)
+    out.push(text[c.at + c.delete..text.len()])
+    out
+}
+
+/// Runs a command, checking that the change it reports is what happened to the text.
+priv fn run(mut e: Editor, command: Command) {
+    let old = e.text().to_owned()
+    if e.run(command) is .Some(c) {
+        assert spliced(old, c) == e.text() && old != e.text()
+    } else {
+        assert old == e.text()
+    }
+}
+
+/// Whether the command leaves the text alone.
+priv fn after_none(marked: str, command: Command) -> bool {
+    let e = ed(marked)
+    e.run(command) == .None
+}
+
+priv fn after_with(marked: str, move options: Options, command: Command) -> str {
+    let e = ed_with(marked, move options)
+    run(mut e, command)
+    show(e)
+}
+
+priv fn after(marked: str, command: Command) -> str { after_with(marked, Options {}, command) }
+priv fn mv(to: Motion) -> Command { .Move { to, select: false } }
+priv fn sel(to: Motion) -> Command { .Move { to, select: true } }
+priv fn del(to: Motion) -> Command { .Delete { to } }
+priv fn ins(text: str) -> Command { .Insert { text: text.clone() } }
+
+test "typing replaces the selection and reports only what differs" {
+    assert after("|", ins("a")) == "a|"
+    assert after("ab|c", ins("xy")) == "abxy|c"
+    assert after("a^bcd|e", ins("X")) == "aX|e"
+    let e = ed("a^bcd|e")
+    assert e.run(ins("bXd")) == .Some(Change { at: 2, delete: 1, insert: "X" })
+    assert show(e) == "abXd|e"
+    let same = ed("a|bc^d")
+    assert same.run(ins("bc")) == .None && show(same) == "abc|d"
+    assert after("a^bc|", ins("")) == "a|"
+    assert after_none("a|", ins(""))
+    // A change never starts or ends inside a character.
+    let accent = ed("^é|")
+    assert accent.run(ins("è")) == .Some(Change { at: 0, delete: 2, insert: "è" })
+    let end = ed("^日x|")
+    assert end.run(ins("月x")) == .Some(Change { at: 0, delete: 3, insert: "月" })
+}
+
+test "inserted CRLF and CR become LF and NUL is dropped" {
+    assert after("|", ins("a\r\nb\rc\0d\n\r")) == "a\nb\ncd\n\n|"
+    assert after_none("ab|", ins("\0"))
+    let e = ed("|")
+    run(mut e, ins("x\r\ny\r\n"))
+    assert e.line_count() == 3 && e.line_range(1) == (2, 3) && e.line_range(2) == (4, 4)
+}
+
+test "newline copies the indentation up to the cursor" {
+    assert after("    ab|cd", .Newline) == "    ab\n    |cd"
+    assert after("  |  x", .Newline) == "  \n  |  x"
+    assert after("|    x", .Newline) == "\n|    x"
+    assert after("\t x|", .Newline) == "\t x\n\t |"
+    assert after("|", .Newline) == "\n|"
+    assert after("  a^b\n      c|d", .Newline) == "  a\n  |d"
+}
+
+test "indent inserts up to the next stop" {
+    assert after("|", .Indent) == "    |"
+    assert after("ab|c", .Indent) == "ab  |c"
+    assert after("日|", .Indent) == "日  |"
+    assert after("a^bc|d", .Indent) == "a   |d"
+    assert after_with("ab|", Options { tabs: true }, .Indent) == "ab\t|"
+    assert after_with("abc|", Options { tab_width: 2 }, .Indent) == "abc |"
+    // A whole line with its break is still one line: it is replaced like any selection.
+    assert after("^ab\n|cd", .Indent) == "^    ab\n|cd"
+}
+
+test "indent moves every selected line, skipping blank ones" {
+    assert after("a^a\n\n  \nb|b\nc", .Indent) == "    a^a\n\n  \n    b|b\nc"
+    assert after("|aa\nbb\n^cc", .Indent) == "|    aa\n    bb\n^cc"
+    assert after_with("^a\nb|", Options { tabs: true }, .Indent) == "^\ta\n\tb|"
+    assert after_none("^\n\n|", .Indent)
+    let e = ed("x\na^\nb|\ny")
+    assert e.run(.Indent) == .Some(Change { at: 2, delete: 2, insert: "    a\n    " })
+    assert show(e) == "x\n    a^\n    b|\ny"
+}
+
+test "outdent removes at most one indent from each line" {
+    assert after("      a|", .Outdent) == "    a|"
+    assert after("    a|", .Outdent) == "a|"
+    assert after("  |  a", .Outdent) == "|a"
+    assert after("\t\ta|", .Outdent) == "\ta|"
+    assert after("  \ta|", .Outdent) == "\ta|"
+    assert after("        a^a\n  bb\n\ncc\n\td|d\n    e", .Outdent) == "    a^a\nbb\n\ncc\nd|d\n    e"
+    assert after("    a\n    b^\n|    c", .Outdent) == "    a\nb^\n|    c"
+    assert after_none("a|\nb", .Outdent)
+    assert after_none("|", .Outdent)
+    let e = ed("^        a\n    b|")
+    assert e.run(.Outdent) == .Some(Change { at: 4, delete: 10, insert: "a\n" })
+}
+
+test "backspace in leading spaces goes back to the indent stop" {
+    assert after("        |x", del(.Left)) == "    |x"
+    assert after("      |x", del(.Left)) == "    |x"
+    assert after("    |", del(.Left)) == "|"
+    assert after("ab\n     |", del(.Left)) == "ab\n    |"
+    assert after("\t  |x", del(.Left)) == "\t|x"
+    assert after("  \t|x", del(.Left)) == "  |x"
+    assert after("a    |", del(.Left)) == "a   |"
+    // A mark typed by someone else joins the space before the cursor into one character.
+    let e = ed(" |x")
+    assert (try e.apply([change(1, 0, "\u{301}")])).is_ok()
+    run(mut e, del(.Left))
+    assert e.text() == "\u{301}x" && e.caret() == 0
+    assert after_with("    |", Options { tab_width: 2 }, del(.Left)) == "  |"
+}
+
+test "delete removes what the motion passes over, or the selection" {
+    assert after("ab|c", del(.Left)) == "a|c"
+    assert after("ab|c", del(.Right)) == "ab|"
+    assert after("ab\n|c", del(.Left)) == "ab|c"
+    assert after("ab|\nc", del(.Right)) == "ab|c"
+    assert after("|a", del(.Left)) == "|a"
+    assert after("a|", del(.Right)) == "a|"
+    assert after("|", del(.Left)) == "|"
+    assert after("one two|", del(.WordLeft)) == "one |"
+    assert after("one |two three", del(.WordRight)) == "one | three"
+    assert after("ab|cd\nef", del(.LineEnd)) == "ab|\nef"
+    assert after("ab|cd", del(.LineStart)) == "|cd"
+    assert after("a\nbc|d", del(.TextStart)) == "|d"
+    assert after("a|b\ncd", del(.TextEnd)) == "a|"
+    assert after("ab\nc|d", del(.Up)) == "a|d"
+    assert after("a^bc|d", del(.TextEnd)) == "a|d"
+}
+
+test "movement goes by what is seen as one character" {
+    for g in ["e\u{301}", "👨‍👩‍👧", "👍🏽", "🇬🇧", "日"] {
+        let text = "a${g}b"
+        let e = Editor.new(text, Options {})
+        run(mut e, mv(.Right))
+        run(mut e, mv(.Right))
+        assert e.caret() == 1 + g.len()
+        run(mut e, mv(.Left))
+        assert e.caret() == 1
+        run(mut e, del(.Right))
+        assert e.text() == "ab"
+        let back = ed_with(text, Options {})
+        run(mut back, mv(.TextEnd))
+        run(mut back, mv(.Left))
+        run(mut back, del(.Left))
+        assert back.text() == "ab"
+    }
+}
+
+test "left and right cross lines and collapse a selection" {
+    assert after("ab\n|c", mv(.Left)) == "ab|\nc"
+    assert after("ab|\nc", mv(.Right)) == "ab\n|c"
+    assert after("|a", mv(.Left)) == "|a"
+    assert after("a|", mv(.Right)) == "a|"
+    assert after("a^bc|d", mv(.Left)) == "a|bcd"
+    assert after("a^bc|d", mv(.Right)) == "abc|d"
+    assert after("a|bc^d", mv(.Right)) == "abc|d"
+    assert after("ab|c", sel(.Left)) == "a|b^c"
+    assert after("a^b|c", sel(.Right)) == "a^bc|"
+    assert after("ab^cd|", sel(.LineStart)) == "|ab^cd"
+}
+
+test "word motions treat words and punctuation as runs and stop at line breaks" {
+    assert after("|  foo_1 == bar", mv(.WordRight)) == "  foo_1| == bar"
+    assert after("foo| == bar", mv(.WordRight)) == "foo ==| bar"
+    assert after("|été.b", mv(.WordRight)) == "été|.b"
+    assert after("ab|  \ncd", mv(.WordRight)) == "ab  |\ncd"
+    assert after("ab|\ncd", mv(.WordRight)) == "ab\n|cd"
+    assert after("foo ==| bar", mv(.WordLeft)) == "foo |== bar"
+    assert after("foo bar  |", mv(.WordLeft)) == "foo |bar  "
+    assert after("ab\n  |cd", mv(.WordLeft)) == "ab\n|  cd"
+    assert after("ab\n|cd", mv(.WordLeft)) == "ab|\ncd"
+    assert after("|", mv(.WordLeft)) == "|"
+    assert after("|", mv(.WordRight)) == "|"
+    assert after("ab cd|", sel(.WordLeft)) == "ab |cd^"
+}
+
+test "line start goes to the indentation first, then to the very start" {
+    assert after("  \tab|c", mv(.LineStart)) == "  \t|abc"
+    assert after("  |abc", mv(.LineStart)) == "|  abc"
+    assert after("|  abc", mv(.LineStart)) == "  |abc"
+    assert after("x\n   |", mv(.LineStart)) == "x\n|   "
+    assert after("a|bc\nd", mv(.LineEnd)) == "abc|\nd"
+    assert after("ab\nc|d", mv(.TextStart)) == "|ab\ncd"
+    assert after("a|b\ncd", mv(.TextEnd)) == "ab\ncd|"
+}
+
+test "up and down remember the column across short lines" {
+    let e = ed("abcde|f\nx\n\nabcdefgh")
+    run(mut e, mv(.Down))
+    assert show(e) == "abcdef\nx|\n\nabcdefgh"
+    run(mut e, mv(.Down))
+    run(mut e, mv(.Down))
+    assert show(e) == "abcdef\nx\n\nabcde|fgh"
+    run(mut e, mv(.Up))
+    run(mut e, mv(.Up))
+    run(mut e, mv(.Up))
+    assert show(e) == "abcde|f\nx\n\nabcdefgh"
+    // Any other command forgets the column.
+    run(mut e, mv(.Down))
+    run(mut e, mv(.Left))
+    run(mut e, mv(.Down))
+    run(mut e, mv(.Down))
+    assert show(e) == "abcdef\nx\n\n|abcdefgh"
+}
+
+test "up and down count tabs and wide characters" {
+    assert after("\t|x\nabcdefg", mv(.Down)) == "\tx\nabcd|efg"
+    assert after("abcd|\n\tx", mv(.Down)) == "abcd\n\t|x"
+    assert after("abcd|\n日本語", mv(.Down)) == "abcd\n日本|語"
+    assert after("日本|\nabcdef", mv(.Down)) == "日本\nabcd|ef"
+    assert after("a\u{301}b|\n👍👍", mv(.Down)) == "a\u{301}b\n👍|👍"
+}
+
+test "the first and last line, and several lines at once" {
+    assert after("ab|c\nd", mv(.Up)) == "|abc\nd"
+    assert after("a\nb|cd", mv(.Down)) == "a\nbcd|"
+    assert after("|", mv(.Up)) == "|"
+    assert after("|", mv(.Down)) == "|"
+    assert after("a0\nb1\nc2\nd|3", mv(.LinesUp { count: 2 })) == "a0\nb|1\nc2\nd3"
+    assert after("a0\nb|1\nc2", mv(.LinesUp { count: 50 })) == "a|0\nb1\nc2"
+    assert after("a|0\nb1\nc2", mv(.LinesDown { count: std.u64.MAX })) == "a0\nb1\nc|2"
+    assert after("a|b\ncd", mv(.LinesDown { count: 0 })) == "a|b\ncd"
+    // From a selection, up starts at its first end and down at its last.
+    assert after("abc\nd^ef\ng|hi\njkl", mv(.Up)) == "a|bc\ndef\nghi\njkl"
+    assert after("abc\nd^ef\ng|hi\njkl", mv(.Down)) == "abc\ndef\nghi\nj|kl"
+    assert after("ab|c\nde", sel(.Down)) == "ab^c\nde|"
+}
+
+test "placing the caret and selecting words, lines and everything" {
+    assert after("|abé", .PlaceCaret { at: 3, select: false }) == "ab|é"
+    assert after("|ab", .PlaceCaret { at: 99, select: true }) == "^ab|"
+    assert after("|foo_1 bar", .SelectWord { at: 2 }) == "^foo_1| bar"
+    assert after("|foo bar", .SelectWord { at: 3 }) == "^foo| bar"
+    assert after("|foo   bar", .SelectWord { at: 4 }) == "foo^   |bar"
+    assert after("|a += b", .SelectWord { at: 2 }) == "a ^+=| b"
+    assert after("|ab\ncd", .SelectWord { at: 2 }) == "^ab|\ncd"
+    assert after("|a\n\nb", .SelectWord { at: 2 }) == "a\n|\nb"
+    assert after("|", .SelectWord { at: 0 }) == "|"
+    assert after("|ab\ncd\nef", .SelectLine { at: 4 }) == "ab\n^cd\n|ef"
+    assert after("|ab\ncd", .SelectLine { at: 4 }) == "ab\n^cd|"
+    assert after("|", .SelectLine { at: 0 }) == "|"
+    assert after("a|b\nc", .SelectAll) == "^ab\nc|"
+    assert ed("a^b\nc|d").selected_text() == "b\nc"
+    assert ed("ab|").selected_text() == ""
+}
+
+test "a read-only editor moves and selects but never changes" {
+    for command in [ins("x"), .Newline, .Indent, .Outdent, del(.Left), del(.Right)] {
+        let e = ed_with("    a^b\n    c|d", Options { read_only: true })
+        assert e.run(command) == .None && show(e) == "    a^b\n    c|d"
+    }
+    assert after_with("a|b", Options { read_only: true }, mv(.Right)) == "ab|"
+    assert after_with("a|b", Options { read_only: true }, .SelectAll) == "^ab|"
+    let e = ed_with("a|b", Options { read_only: true })
+    assert (try e.apply([Change { at: 0, delete: 0, insert: "z" }])).is_ok()
+    assert show(e) == "za|b"
+}
+
+priv fn applied(marked: str, changes: [Change]) -> str fails { BadChange } {
+    let e = ed(marked)
+    e.apply(changes)?
+    show(e)
+}
+
+priv fn change(at: u64, delete: u64, insert: str) -> Change { Change { at, delete, insert: insert.clone() } }
+
+test "EDIT-7 the cursor stays with its text when others edit" {
+    assert applied("ab|cd", [change(0, 0, "xx")])? == "xxab|cd"
+    assert applied("ab|cd", [change(3, 1, "yy")])? == "ab|cyy"
+    assert applied("ab|cd", [change(2, 0, "X")])? == "ab|Xcd"
+    assert applied("ab|cd", [change(1, 2, "")])? == "a|d"
+    assert applied("ab|cd", [change(1, 2, "XYZ")])? == "a|XYZd"
+    assert applied("ab|cd", [change(0, 2, "XYZ")])? == "XYZ|cd"
+    assert applied("ab|cd", [change(2, 1, "XY")])? == "ab|XYd"
+    assert applied("ab|cd", [change(0, 2, "")])? == "|cd"
+}
+
+test "EDIT-7 text inserted at the edge of a selection is not selected" {
+    assert applied("a^bc|d", [change(1, 0, "X")])? == "aX^bc|d"
+    assert applied("a^bc|d", [change(3, 0, "X")])? == "a^bc|Xd"
+    assert applied("a|bc^d", [change(1, 0, "X")])? == "aX|bc^d"
+    assert applied("a|bc^d", [change(3, 0, "X")])? == "a|bc^Xd"
+    assert applied("a^bc|d", [change(2, 0, "X")])? == "a^bXc|d"
+    assert applied("a^bc|d", [change(1, 1, "XY")])? == "aXY^c|d"
+    assert applied("a^bc|d", [change(2, 1, "XY")])? == "a^b|XYd"
+    assert applied("a^bc|d", [change(0, 2, "XY")])? == "XY^c|d"
+    assert applied("a^bc|d", [change(2, 2, "XY")])? == "a^b|XY"
+    assert applied("a^bc|d", [change(1, 2, "XY")])? == "a|XYd"
+    assert applied("a^bc|d", [change(0, 4, "XY")])? == "|XY"
+    // Both ends were deleted by one change; a later one inserts at the same place.
+    assert applied("a^bc|de", [change(1, 0, "Z"), change(1, 2, "")])? == "a|Zde"
+}
+
+test "several changes are all made at once" {
+    let e = ed("one\ntwo\nthr|ee")
+    assert (try e.apply([change(0, 3, "1"), change(4, 0, "a\nb\n"), change(7, 1, ""), change(13, 0, "!\n")])).is_ok()
+    assert show(e) == "1\na\nb\ntwothr|ee!\n"
+    assert e.line_count() == 5 && e.line_range(3) == (6, 15)
+    assert applied("|ab", [change(1, 0, "x"), change(1, 0, "y")])? == "|axyb"
+    assert applied("ab|", [change(0, 1, ""), change(1, 0, "x")])? == "xb|"
+    assert applied("a|b", [])? == "a|b"
+}
+
+test "a bad change is refused and nothing happens" {
+    let bad: Vec<Vec<Change>> = [
+        [change(5, 0, "x")],
+        [change(0, 5, "")],
+        [change(2, std.u64.MAX, "")],
+        [change(std.u64.MAX, 1, "")],
+        [change(std.u64.MAX, std.u64.MAX, "")],
+        [change(2, 1, ""), change(0, 1, "")],
+        [change(0, 2, ""), change(1, 1, "")],
+        [change(1, 0, ""), change(0, 0, "x")],
+        [change(0, 0, "x"), change(3, 0, "y")],
+        [change(0, 3, "")],
+        [change(0, 0, "a\rb")],
+        [change(0, 0, "a\r\n")],
+        [change(0, 0, "\0")],
+        [change(0, 0, "ok"), change(4, 1, "")],
+    ]
+    for changes in bad {
+        let e = ed("a^bé|")
+        assert (try e.apply(changes.view_of())).is_err()
+        assert show(e) == "a^bé|" && e.line_count() == 1
+    }
+}
+
+priv fn accented(command: Command) -> str {
+    let e = ed("ae|b")
+    assert (try e.apply([change(2, 0, "\u{301}")])).is_ok() && e.caret() == 2
+    run(mut e, command)
+    show(e)
+}
+
+test "a combining mark typed by someone else leaves the cursor inside a character" {
+    // Another user adds an accent to the letter before the cursor.
+    assert accented(mv(.Left)) == "a|e\u{301}b"
+    assert accented(mv(.Right)) == "ae\u{301}|b"
+    assert accented(del(.Left)) == "a|\u{301}b"
+    assert accented(del(.Right)) == "ae|b"
+    assert accented(ins("x")) == "aex|\u{301}b"
+    assert accented(mv(.WordRight)) == "ae\u{301}b|"
+    assert accented(mv(.WordLeft)) == "|ae\u{301}b"
+    assert accented(.SelectWord { at: 2 }) == "^ae\u{301}b|"
+    assert accented(.Newline) == "ae\n|\u{301}b"
+}
+
+test "the cursor between the halves of a flag moves to the end of that flag" {
+    let e = ed("🇬🇧🇫🇷")
+    let _ = e.run(.PlaceCaret { at: 4, select: false })
+    run(mut e, mv(.Right))
+    assert e.caret() == 8
+}
+
+test "columns and byte positions convert both ways" {
+    let e = ed("a\t日e\u{301}👍\n\nxy|")
+    let edges: Vec<(u64, u64)> = [(0, 0), (1, 1), (2, 4), (5, 6), (8, 7), (12, 9)]
+    for (at, column) in edges {
+        assert e.column_of(at) == column && e.at_column(0, column) == at
+    }
+    assert e.column_of(6) == 6
+    assert e.at_column(0, 2) == 1 && e.at_column(0, 3) == 2 && e.at_column(0, 5) == 2
+    assert e.at_column(0, 8) == 8
+    assert e.at_column(0, 100) == 12 && e.at_column(1, 3) == 13 && e.at_column(2, 1) == 15
+    assert e.column_of(16) == 2 && e.column_of(999) == 2
+    assert ed_with("\t\t|", Options { tab_width: 8 }).column_of(2) == 16
+    assert ed_with("\t|", Options { tab_width: 0 }).column_of(1) == 1
+}
+
+test "the highlighter hears of changes last first, by line" {
+    let e = ed("a\nb\nc\nd\ne|")
+    assert e.replace([change(0, 3, "x"), change(4, 0, "\n\n"), change(8, 1, "!\n")]) == [(4, 0, 1), (2, 0, 2), (0, 1, 0)]
+    assert e.replace([change(0, 0, "y")]) == [(0, 0, 0)]
+}
+
+test "the remembered column lasts until others move the cursor sideways" {
+    let e = ed("abcd|\nx\nabcdefgh")
+    run(mut e, mv(.Down))
+    assert (try e.apply([change(0, 0, "zz\n")])).is_ok()
+    run(mut e, mv(.Down))
+    assert show(e) == "zz\nabcd\nx\nabcd|efgh"
+    run(mut e, mv(.Up))
+    assert (try e.apply([change(8, 0, "y")])).is_ok()
+    run(mut e, mv(.Down))
+    assert show(e) == "zz\nabcd\nyx\nab|cdefgh"
+}
