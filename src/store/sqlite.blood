@@ -1,0 +1,294 @@
+/// `Store` on SQLite. The server provides it together with the database it runs on:
+///
+/// ```blood
+/// provide { sql.sqlite.Open(path, .{}), store.Sqlite } {
+///     serve()?
+/// }
+/// ```
+///
+/// `Sqlite` opens nothing itself, since a Blood layer cannot hold a database: `Open` does that
+/// (WAL mode, needs `std.sys.Fs`, `Clock` and `Random`). On entry `Sqlite` checks the journal mode
+/// and runs the migrations. It fails with `Error` if it cannot, and `Open` with `sql.Error`.
+namespace store
+
+pub layer Sqlite = { Durable, Tables }
+
+/// Makes every commit survive power loss. `Open` starts each writer connection at
+/// `synchronous = NORMAL`, including the one that silently replaces a writer after a disk error,
+/// so this sets `FULL` again for each transaction and then asks the connection that will commit
+/// whether it took. A statement outside a transaction gets one of its own.
+pub layer Durable: sql.Db needs { sql.Db, sql.sqlite.Sqlite } {
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { begin_durably(mode)? }
+
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if !(tx is .Auto) { return sql.Db.run(tx, kind, s, params, stmt_id)? }
+        let own = begin_durably(.Immediate)?
+        errdefer roll_back(own)
+        let out = sql.Db.run(.In(own), kind, s, params, stmt_id)?
+        sql.Db.commit(own)?
+        out
+    }
+
+    // These would write without passing through `begin`. Nothing here needs them.
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { fail sql.Error.Usage }
+    fn exec_script(s: str) fails { sql.Error } { fail sql.Error.Usage }
+    fn begin_with_foreign_keys(mode: sql.ForeignKeysMode) -> (u64, sql.ForeignKeysMode) fails { sql.Error } {
+        fail sql.Error.Usage
+    }
+    ..
+}
+
+/// Here `sql.Db` is the database `Durable` wraps.
+priv fn begin_durably(mode: sql.TxMode) -> u64 needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+    let tx = sql.Db.begin(mode)?
+    errdefer roll_back(tx)
+    let out = sql.Db.run(.In(tx), .Query, "PRAGMA synchronous", [], 0)?
+    let full = match out {
+        .Rows { rows } => rows.items.len() == 1 && rows.items[0].vals[0] == sql.Val.Int(2),
+        _ => false,
+    }
+    if !full { fail sql.Error.Internal }
+    tx
+}
+
+/// For a failure path, where the first error is the one to report.
+priv fn roll_back(tx: u64) needs { sql.Db } {
+    let _ = (try sql.Db.rollback(tx)).ok()
+}
+
+priv fn migrations() -> Vec<sql.Migration> {
+    [
+        sql.Migration { version: 1, name: "init", up: """
+            CREATE TABLE rooms(
+                id TEXT NOT NULL PRIMARY KEY,
+                name TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                last_message INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE files(
+                id INTEGER PRIMARY KEY,
+                room TEXT NOT NULL REFERENCES rooms(id),
+                name TEXT NOT NULL,
+                rev INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(room, name));
+            CREATE TABLE snapshots(
+                file INTEGER PRIMARY KEY REFERENCES files(id),
+                rev INTEGER NOT NULL,
+                text TEXT NOT NULL);
+            CREATE TABLE edits(
+                file INTEGER NOT NULL REFERENCES files(id),
+                rev INTEGER NOT NULL,
+                client INTEGER NOT NULL,
+                seq INTEGER NOT NULL,
+                edit TEXT NOT NULL,
+                PRIMARY KEY(file, rev));
+            CREATE TABLE writers(
+                file INTEGER NOT NULL REFERENCES files(id),
+                client INTEGER NOT NULL,
+                seq INTEGER NOT NULL,
+                PRIMARY KEY(file, client));
+            CREATE TABLE messages(
+                room TEXT NOT NULL REFERENCES rooms(id),
+                id INTEGER NOT NULL,
+                sender TEXT NOT NULL,
+                text TEXT NOT NULL,
+                at_ms INTEGER NOT NULL,
+                PRIMARY KEY(room, id));
+            """ },
+    ]
+}
+
+priv fn prepare() needs { sql.Db, sql.sqlite.Sqlite } fails { Error } {
+    // Without WAL, some crash states leave a file that cannot be opened.
+    let mode = sql.sqlite.Sqlite.pragma_str("journal_mode") catch { e => fail failed("open", e) }
+    if mode != "wal" { fail Error.Database { detail: "open: the database is not in WAL mode" } }
+    let _ = sql.migrate(migrations().view_of()) catch { e => fail failed("open", e) }
+}
+
+/// `sql.Error` carries no text from statements or their parameters, so this cannot leak any.
+priv fn failed(op: str, e: sql.Error) -> Error { Error.Database { detail: "$op: $e" } }
+
+/// Opens a transaction. The caller runs its statements under `sql.InTx`, commits, and rolls back
+/// with `errdefer`.
+priv fn begin(op: str) -> u64 needs { sql.Db } fails { Error } {
+    sql.Db.begin(.Immediate) catch { e => fail failed(op, e) }
+}
+
+priv fn commit(op: str, tx: u64) needs { sql.Db } fails { Error } {
+    sql.Db.commit(tx) catch { e => fail failed(op, e) }
+}
+
+priv fn exec(op: str, q: sql.Query) -> i64 needs { sql.Db } fails { Error } {
+    q.exec() catch { e => fail failed(op, e) }
+}
+
+priv fn rows<T: sql.Row>(op: str, q: sql.Query) -> Vec<T> needs { sql.Db } fails { Error } {
+    q.query_as<T>() catch { e => fail failed(op, e) }
+}
+
+@derive(sql.Row)
+priv struct RoomRow { id: str, name: str, password_hash: str }
+
+@derive(sql.Row)
+priv struct FileRow { id: i64, name: str }
+
+@derive(sql.Row)
+priv struct HeadRow { rev: i64, snapshot_rev: i64, snapshot: str }
+
+@derive(sql.Row)
+priv struct EditRow { rev: i64, client: i64, seq: i64, edit: str }
+
+@derive(sql.Row)
+priv struct MessageRow { id: i64, sender: str, text: str, at_ms: i64 }
+
+/// A single integer column, named `n`.
+@derive(Copy, sql.Row)
+priv struct Number { n: i64 }
+
+// SQLite integers are signed. Numbers are stored with the same bits. Client numbers are only ever
+// compared for equality in SQL; revisions and IDs count up from 0, so their order holds too.
+
+priv layer Tables: Store needs { sql.Db, sql.sqlite.Sqlite } fails { Error } {
+    let ready: () = prepare()?
+
+    fn create_room(room: Room) -> () fails { Error } {
+        let added = exec("create_room", sql"INSERT INTO rooms(id, name, password_hash) VALUES(${room.id}, ${room.name}, ${room.password_hash}) ON CONFLICT(id) DO NOTHING")?
+        if added == 0 { fail Error.Taken }
+    }
+
+    fn room(id: str) -> Option<Room> fails { Error } {
+        let found = rows<RoomRow>("room", sql"SELECT id, name, password_hash FROM rooms WHERE id = $id")?
+        if found.is_empty() { return .None }
+        .Some(Room { id: found[0].id.clone(), name: found[0].name.clone(), password_hash: found[0].password_hash.clone() })
+    }
+
+    fn add_file(room: str, name: str, text: str) -> core.FileInfo fails { Error } {
+        let tx = begin("add_file")?
+        errdefer roll_back(tx)
+        let file = provide { sql.InTx(tx) } { insert_file(room, name, text)? }
+        commit("add_file", tx)?
+        file
+    }
+
+    fn files(room: str) -> Vec<core.FileInfo> fails { Error } {
+        let found = rows<FileRow>("files", sql"SELECT id, name FROM files WHERE room = $room ORDER BY id")?
+        let out: Vec<core.FileInfo> = []
+        for r in found { out.push(core.FileInfo { id: r.id.cast_unsigned(), name: r.name.clone() }) }
+        out
+    }
+
+    fn load_file(room: str, file: u64) -> core.Document fails { Error } {
+        // One transaction, so that the snapshot and the log are of the same moment.
+        let tx = begin("load_file")?
+        errdefer roll_back(tx)
+        let document = provide { sql.InTx(tx) } { read_document(room, file)? }
+        commit("load_file", tx)?
+        document
+    }
+
+    fn save_edits(edits: Vec<FileEdit>) -> () fails { Error } {
+        let tx = begin("save_edits")?
+        errdefer roll_back(tx)
+        provide { sql.InTx(tx) } {
+            for e in edits { insert_edit(e)? }
+        }
+        commit("save_edits", tx)?
+    }
+
+    fn save_snapshot(file: u64, rev: u64, text: str) -> () fails { Error } {
+        let tx = begin("save_snapshot")?
+        errdefer roll_back(tx)
+        provide { sql.InTx(tx) } { replace_snapshot(file, rev, text)? }
+        commit("save_snapshot", tx)?
+    }
+
+    fn add_message(room: str, sender: str, text: str, at_ms: i64) -> core.Message fails { Error } {
+        let tx = begin("add_message")?
+        errdefer roll_back(tx)
+        let message = provide { sql.InTx(tx) } { insert_message(room, sender, text, at_ms)? }
+        commit("add_message", tx)?
+        message
+    }
+
+    fn messages(room: str, limit: u64) -> Vec<core.Message> fails { Error } {
+        // A negative LIMIT would mean no limit.
+        let most = std.num.min(limit, std.i64.MAX.cast_unsigned()).cast_signed()
+        let found = rows<MessageRow>("messages", sql"SELECT id, sender, text, at_ms FROM messages WHERE room = $room ORDER BY id DESC LIMIT $most")?
+        let out: Vec<core.Message> = []
+        for i in 0..found.len() {
+            let r = found.get_view(found.len() - 1 - i) ?? fail Error.Corrupt
+            out.push(core.Message { id: r.id.cast_unsigned(), sender: r.sender.clone(), text: r.text.clone(), at_ms: r.at_ms })
+        }
+        out
+    }
+}
+
+priv fn insert_file(room: str, name: str, text: str) -> core.FileInfo needs { sql.Db } fails { Error } {
+    if rows<Number>("add_file", sql"SELECT 1 AS n FROM rooms WHERE id = $room")?.is_empty() { fail Error.NoSuchRoom }
+    let added = rows<Number>("add_file", sql"INSERT INTO files(room, name) VALUES($room, $name) ON CONFLICT(room, name) DO NOTHING RETURNING id AS n")?
+    if added.is_empty() { fail Error.Taken }
+    let id = added[0].n
+    let _ = exec("add_file", sql"INSERT INTO snapshots(file, rev, text) VALUES($id, 0, $text)")?
+    core.FileInfo { id: id.cast_unsigned(), name: name.clone() }
+}
+
+priv fn read_document(room: str, file: u64) -> core.Document needs { sql.Db } fails { Error } {
+    let id = file.cast_signed()
+    let head = rows<HeadRow>("load_file", sql"SELECT f.rev AS rev, s.rev AS snapshot_rev, s.text AS snapshot FROM files f JOIN snapshots s ON s.file = f.id WHERE f.id = $id AND f.room = $room")?
+    if head.is_empty() { fail Error.NoSuchFile }
+    let saved = rows<EditRow>("load_file", sql"SELECT rev, client, seq, edit FROM edits WHERE file = $id ORDER BY rev")?
+    // A log that lost its end would otherwise load as an older text.
+    if saved.len() != head[0].rev.cast_unsigned() { fail Error.Corrupt }
+    let log: Vec<core.Accepted> = Vec.with_capacity(saved.len())
+    for r in saved {
+        let edit: Option<core.Edit> = try std.json.decode<core.Edit>(r.edit)
+        log.push(core.Accepted {
+            rev: r.rev.cast_unsigned(),
+            client: r.client.cast_unsigned(),
+            seq: r.seq.cast_unsigned(),
+            edit: edit ?? fail Error.Corrupt,
+        })
+    }
+    let document: Option<core.Document> = try core.Document.restore(head[0].snapshot.clone(), head[0].snapshot_rev.cast_unsigned(), move log)
+    document ?? fail Error.Corrupt
+}
+
+/// Saves one edit, provided it is the next one for its file and for its client.
+priv fn insert_edit(e: FileEdit) needs { sql.Db } fails { Error } {
+    let id = e.file.cast_signed()
+    if e.edit.rev != saved_rev("save_edits", id)? + 1 { fail Error.Corrupt }
+    let client = e.edit.client.cast_signed()
+    let last = rows<Number>("save_edits", sql"SELECT seq AS n FROM writers WHERE file = $id AND client = $client")?
+    let last_seq = if last.is_empty() { 0 } else { last[0].n.cast_unsigned() }
+    if e.edit.seq != last_seq + 1 { fail Error.Corrupt }
+
+    let rev = e.edit.rev.cast_signed()
+    let seq = e.edit.seq.cast_signed()
+    let edit = std.json.encode(e.edit.edit)
+    let _ = exec("save_edits", sql"INSERT INTO edits(file, rev, client, seq, edit) VALUES($id, $rev, $client, $seq, $edit)")?
+    let _ = exec("save_edits", sql"INSERT INTO writers(file, client, seq) VALUES($id, $client, $seq) ON CONFLICT(file, client) DO UPDATE SET seq = excluded.seq")?
+    let _ = exec("save_edits", sql"UPDATE files SET rev = $rev WHERE id = $id")?
+}
+
+/// The file's latest saved revision.
+priv fn saved_rev(op: str, file: i64) -> u64 needs { sql.Db } fails { Error } {
+    let found = rows<Number>(op, sql"SELECT rev AS n FROM files WHERE id = $file")?
+    if found.is_empty() { fail Error.NoSuchFile }
+    found[0].n.cast_unsigned()
+}
+
+/// There is one snapshot per file, and it only moves forward.
+priv fn replace_snapshot(file: u64, rev: u64, text: str) needs { sql.Db } fails { Error } {
+    let id = file.cast_signed()
+    if rev > saved_rev("save_snapshot", id)? { fail Error.Corrupt }
+    let at = rev.cast_signed()
+    let _ = exec("save_snapshot", sql"UPDATE snapshots SET rev = $at, text = $text WHERE file = $id AND rev < $at")?
+}
+
+priv fn insert_message(room: str, sender: str, text: str, at_ms: i64) -> core.Message needs { sql.Db } fails { Error } {
+    let next = rows<Number>("add_message", sql"UPDATE rooms SET last_message = last_message + 1 WHERE id = $room RETURNING last_message AS n")?
+    if next.is_empty() { fail Error.NoSuchRoom }
+    let id = next[0].n
+    let _ = exec("add_message", sql"INSERT INTO messages(room, id, sender, text, at_ms) VALUES($room, $id, $sender, $text, $at_ms)")?
+    core.Message { id: id.cast_unsigned(), sender: sender.clone(), text: text.clone(), at_ms }
+}

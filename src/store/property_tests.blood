@@ -1,0 +1,186 @@
+namespace store
+
+// Random operations on the store and on a plain in-memory reference must agree, whatever gets
+// saved or refused and however often the database is closed and reopened.
+
+struct RefFile {
+    id: u64
+    room: str
+    name: str
+    /// `texts[rev]` is the text at that revision.
+    texts: Vec<str>
+    log: Vec<core.Accepted>
+}
+
+struct RefStore {
+    rooms: Vec<str>
+    files: Vec<RefFile>
+    messages: Map<str, Vec<core.Message>>
+}
+
+fn room_ids() -> Vec<str> { ["a", "b", "c", "nowhere"] }
+
+fn pick_room(mut t: std.Tape) -> str { room_ids()[t.pick(4)].clone() }
+
+fn pick_text(mut t: std.Tape) -> str {
+    let parts = ["", "x", "é", "✓ ", "\n", "𝄞", "'\"\\"]
+    let out = ""
+    for _ in 0..t.pick(4) { out.push(parts[t.pick(parts.len())]) }
+    out
+}
+
+fn RefStore.has_room(r: RefStore, id: str) -> bool { r.rooms.contains(id.clone()) }
+
+/// An edit that the files' logs, extended with `batch`, would accept.
+fn next_edit(r: RefStore, batch: [FileEdit], mut t: std.Tape) -> FileEdit {
+    let f = t.pick(r.files.len())
+    let file = r.files[f].id
+    let text = r.files[f].texts[r.files[f].texts.len() - 1].clone()
+    let rev = r.files[f].log.len()
+    let clients: Vec<u64> = [1, std.i64.MAX.cast_unsigned() + 7, std.u64.MAX]
+    let client = clients[t.pick(clients.len())]
+    let seq: u64 = 1
+    for a in r.files[f].log { if a.client == client { seq += 1 } }
+    for e in batch {
+        if e.file == file {
+            let next: Option<str> = try e.edit.edit.apply(text)
+            text = next ?? "the reference made a bad edit"
+            rev += 1
+            if e.edit.client == client { seq += 1 }
+        }
+    }
+    let at = text.floor_char_boundary(t.pick(text.len() + 1))
+    let end = text.floor_char_boundary(at + t.pick(text.len() - at + 1))
+    let splice = core.Splice { at, delete: end - at, insert: pick_text(mut t) }
+    let edit: Option<core.Edit> = try core.Edit.new(text.len(), [move splice])
+    to_file(file, core.Accepted { rev: rev + 1, client, seq, edit: edit ?? core.Edit.unchanged(0) })
+}
+
+/// Makes one edit of a batch unacceptable.
+fn spoil(mut batch: Vec<FileEdit>, mut t: std.Tape) {
+    let i = t.pick(batch.len())
+    let how = t.pick(3)
+    if how == 0 {
+        batch[i].edit.rev += 1
+    } else if how == 1 {
+        batch[i].edit.seq += 1
+    } else {
+        batch[i].file = 1000
+    }
+}
+
+fn RefStore.apply(mut r: RefStore, e: FileEdit) {
+    for i in 0..r.files.len() {
+        if r.files[i].id == e.file {
+            let next: Option<str> = try e.edit.edit.apply(r.files[i].texts[r.files[i].texts.len() - 1])
+            r.files[i].texts.push(next ?? "the reference made a bad edit")
+            r.files[i].log.push(e.edit.clone())
+        }
+    }
+}
+
+fn random_op(mut r: RefStore, mut t: std.Tape) needs { Store } fails { Error } {
+    let op = t.pick(8)
+    if op == 0 {
+        let id = pick_room(mut t)
+        if id == "nowhere" { return }
+        let added = try Store.create_room(a_room(id))
+        if r.has_room(id) {
+            assert added is .Err(.Taken)
+        } else {
+            assert added.is_ok()
+            r.rooms.push(move id)
+        }
+    } else if op == 1 {
+        let room = pick_room(mut t)
+        let names = ["x", "y", "z"]
+        let name = names[t.pick(3)].clone()
+        let text = pick_text(mut t)
+        let taken = false
+        for f in r.files { if f.room == room && f.name == name { taken = true } }
+        let added = try Store.add_file(room, name, text)
+        if !r.has_room(room) {
+            assert added is .Err(.NoSuchRoom)
+        } else if taken {
+            assert added is .Err(.Taken)
+        } else {
+            match added {
+                .Ok(info) => r.files.push(RefFile { id: info.id, room: move room, name: move name, texts: [move text], log: [] }),
+                .Err(_) => assert false,
+            }
+        }
+    } else if op <= 4 {
+        if r.files.is_empty() { return }
+        let batch: Vec<FileEdit> = []
+        for _ in 0..1 + t.pick(3) { batch.push(next_edit(r, batch.view_of(), mut t)) }
+        let bad = t.pick(4) == 0
+        if bad { spoil(mut batch, mut t) }
+        let sent: Vec<FileEdit> = []
+        for e in batch { sent.push(to_file(e.file, e.edit.clone())) }
+        let saved = try Store.save_edits(sent)
+        assert saved.is_err() == bad
+        if !bad { for e in batch { r.apply(e) } }
+    } else if op == 5 {
+        if r.files.is_empty() { return }
+        let f = t.pick(r.files.len())
+        let rev = t.pick(r.files[f].texts.len() + 1)
+        if rev < r.files[f].texts.len() {
+            Store.save_snapshot(r.files[f].id, rev, r.files[f].texts[rev].clone())?
+        } else {
+            assert (try Store.save_snapshot(r.files[f].id, rev, "")) is .Err(.Corrupt)
+        }
+    } else {
+        let room = pick_room(mut t)
+        let text = pick_text(mut t)
+        let at_ms = t.pick(1000).cast_signed() - 500
+        let added = try Store.add_message(room, "ann", text, at_ms)
+        if r.has_room(room) {
+            let list = r.messages.get_cloned(room) ?? []
+            let want = core.Message { id: list.len() + 1, sender: "ann", text: move text, at_ms }
+            match added {
+                .Ok(got) => assert got == want,
+                .Err(_) => assert false,
+            }
+            list.push(move want)
+            r.messages.insert(move room, move list)
+        } else {
+            assert added is .Err(.NoSuchRoom)
+        }
+    }
+}
+
+fn check_agrees(r: RefStore, mut t: std.Tape) needs { Store } fails { Error } {
+    for id in room_ids() {
+        assert Store.room(id)?.is_some() == r.has_room(id)
+        let files: Vec<core.FileInfo> = []
+        for f in r.files {
+            if f.room == id { files.push(core.FileInfo { id: f.id, name: f.name.clone() }) }
+        }
+        assert Store.files(id)? == files
+        let all = r.messages.get_cloned(id) ?? []
+        let limit = t.pick(5)
+        assert Store.messages(id, limit)? == all.slice(all.len() - std.num.min(limit, all.len()), all.len())
+    }
+    for f in r.files {
+        let got = Store.load_file(f.room, f.id)?
+        let want: Option<core.Document> = try core.Document.restore(f.texts[0].clone(), 0, f.log.clone())
+        let same = match want {
+            .Some(doc) => got == doc && got.text() == f.texts[f.texts.len() - 1],
+            .None => false,
+        }
+        assert same
+    }
+}
+
+test "STORE-1 random operations with reopens agree with an in-memory reference" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let reference = RefStore { rooms: [], files: [], messages: Map.new() }
+        for _ in 0..5 {
+            provide { sql.sqlite.Open("/data/nf.db", .{}), Sqlite } {
+                check_agrees(reference, mut t)?
+                for _ in 0..t.pick(30) { random_op(mut reference, mut t)? }
+                check_agrees(reference, mut t)?
+            }
+        }
+    }
+}

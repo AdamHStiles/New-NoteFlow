@@ -1,0 +1,90 @@
+namespace store
+
+// `sql.sqlite` replaces a writer connection that hits a disk error, and the new one is back at
+// `synchronous = NORMAL`.
+
+service Fault {
+    fn arm();
+    fn disarm();
+    fn armed() -> bool;
+}
+
+layer Switch: Fault {
+    let on: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn arm() { std.sync.Atomic.store(on, 1u64, .SeqCst) }
+    fn disarm() { std.sync.Atomic.store(on, 0u64, .SeqCst) }
+    fn armed() -> bool { std.sync.Atomic.load(on, .SeqCst) == 1 }
+}
+
+/// Once armed, puts the writer back to `NORMAL` just before each transaction begins, as a
+/// replacement would.
+layer Downgrade: sql.Db needs { sql.Db, sql.sqlite.Sqlite, Fault } {
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        if Fault.armed() { sql.sqlite.Sqlite.pragma_exec("synchronous = NORMAL")? }
+        sql.Db.begin(mode)?
+    }
+    ..
+}
+
+test "STORE-2 nothing is reported saved on a connection that is not synchronous FULL" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, Switch } {
+        provide { sql.sqlite.Open("/data/nf.db", .{}), Downgrade, Sqlite } {
+            Store.create_room(a_room("r"))?
+            let f = Store.add_file("r", "a", "")?.id
+            Fault.arm()
+            assert (try Store.create_room(a_room("s"))) is .Err(.Database { .. })
+            assert (try Store.add_file("r", "b", "")) is .Err(.Database { .. })
+            assert (try Store.save_edits([to_file(f, accepted(0, 0, "a", 1, 7, 1))])) is .Err(.Database { .. })
+            assert (try Store.save_snapshot(f, 0, "")) is .Err(.Database { .. })
+            assert (try Store.add_message("r", "ann", "hi", 0)) is .Err(.Database { .. })
+            assert (try sql"DELETE FROM rooms".exec()) is .Err(_)
+            Fault.disarm()
+            assert Store.room("s")?.is_none() && Store.files("r")?.len() == 1
+            assert Store.messages("r", 9)?.is_empty()
+        }
+    }
+}
+
+test "STORE-2 FULL is set again after a disk error replaces the writer" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let replaced: u64 = 0
+        // Positions count every disk write since the disk was made, setup included.
+        for at in 1u64..=120 {
+            provide { std.sim.SimDisk, std.sys.SimFs } {
+                provide { sql.sqlite.Open("/data/nf.db", .{}), Sqlite } {
+                    Store.create_room(a_room("r"))?
+                    let f = Store.add_file("r", "a", "")?.id
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+                    let first = try Store.save_edits([to_file(f, accepted(0, 0, "a", 1, 7, 1))])
+                    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                    if sql.sqlite.Sqlite.pragma_i64("synchronous")? != 2 {
+                        replaced += 1
+                        assert first.is_err()
+                        let rev = Store.load_file("r", f)?.rev()
+                        Store.save_edits([to_file(f, accepted(rev, 0, "b", rev + 1, 7, rev + 1))])?
+                        assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 2
+                    }
+                }
+            }
+        }
+        dbg("fault positions that replaced the writer: $replaced")
+        assert replaced > 0
+    }
+}
+
+@derive(Copy, sql.Row)
+struct Deleted { id: i64 }
+
+test "STORE-2 a statement outside a transaction is synchronous FULL too" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        provide { sql.sqlite.Open("/data/nf.db", .{}), Sqlite } {
+            sql.sqlite.Sqlite.pragma_exec("synchronous = NORMAL")?
+            let _ = sql"DELETE FROM messages".exec()?
+            assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 2
+            sql.sqlite.Sqlite.pragma_exec("synchronous = NORMAL")?
+            let _ = sql"DELETE FROM messages RETURNING id".query_as<Deleted>()?
+            assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 2
+            assert (try sql.Db.exec_script("DELETE FROM messages")) is .Err(.Usage)
+        }
+    }
+}

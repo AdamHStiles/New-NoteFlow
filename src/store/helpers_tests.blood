@@ -1,0 +1,11 @@
+namespace store
+
+/// An edit that inserts `text` at byte `at` of a text `before` bytes long.
+fn accepted(before: u64, at: u64, text: str, rev: u64, client: u64, seq: u64) -> core.Accepted {
+    let edit: Option<core.Edit> = try core.Edit.new(before, [core.Splice { at, delete: 0, insert: text.clone() }])
+    core.Accepted { rev, client, seq, edit: edit ?? core.Edit.unchanged(before) }
+}
+
+fn to_file(file: u64, move edit: core.Accepted) -> FileEdit { FileEdit { file, edit: move edit } }
+
+fn a_room(id: str) -> Room { Room { id: id.clone(), name: "name of $id", password_hash: "hash of $id" } }
