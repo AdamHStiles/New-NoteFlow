@@ -117,7 +117,7 @@ pub fn Pane.reveal(mut p: Pane) {
 /// `Editor.apply`, keeping the lines on screen where they are.
 pub fn Pane.apply(mut p: Pane, changes: [Change]) fails { BadChange } {
     let top = p.editor.line_range(std.num.min(p.top, p.editor.line_count() - 1)).0
-    p.editor.apply_changes(changes)?
+    p.editor.apply(changes)?
     // At the very top, new lines should show rather than push the view down.
     if p.top > 0 { p.top = p.editor.line_of(moved(top, changes)) }
     if p.drag is .Text { unit, from, to } {
@@ -269,7 +269,7 @@ fn wants(held: Held, kind: ui.InputKind, mods: ui.Mods, resized: bool) -> bool {
 }
 
 priv fn Pane.command(mut p: Pane, move command: Command) -> Reply {
-    let change = p.editor.perform(command)
+    let change = p.editor.run(command)
     p.reveal()
     match move change {
         .Some(change) => .Changed { change: move change },
@@ -288,7 +288,7 @@ priv fn Pane.act(mut p: Pane, move action: Action, view: Viewport, mut clip: Cli
             if clip.write(p.copied()) {
                 let (from, to) = p.editor.selection()
                 if from == to {
-                    let _ = p.editor.perform(.SelectLine { at: from })
+                    let _ = p.editor.run(.SelectLine { at: from })
                 }
                 let (from, to) = p.editor.selection()
                 if from != to { return p.command(.Delete { to: .Right }) }
@@ -389,13 +389,13 @@ priv fn Pane.press(mut p: Pane, x: f32, y: f32, clicks: u32, shift: bool, view: 
     let unit: Unit = if shift { .Char } else if clicks == 2 { .Word } else if clicks >= 3 { .Line } else { .Char }
     match unit {
         .Char => {
-            let _ = p.editor.perform(.PlaceCaret { at, select: shift })
+            let _ = p.editor.run(.PlaceCaret { at, select: shift })
         },
         .Word => {
-            let _ = p.editor.perform(.SelectWord { at })
+            let _ = p.editor.run(.SelectWord { at })
         },
         .Line => {
-            let _ = p.editor.perform(.SelectLine { at })
+            let _ = p.editor.run(.SelectLine { at })
         },
     }
     let (from, to) = p.editor.selection()
@@ -413,14 +413,14 @@ priv fn Pane.extend(mut p: Pane, view: Viewport) {
     let .Text { unit, from, to } = p.drag else { return }
     let at = p.position(p.x, p.y, Layout.of(view, p.editor.line_count()))
     if unit is .Char {
-        let _ = p.editor.perform(.PlaceCaret { at, select: true })
+        let _ = p.editor.run(.PlaceCaret { at, select: true })
         return
     }
-    let _ = p.editor.perform(if unit is .Word { .SelectWord { at } } else { .SelectLine { at } })
+    let _ = p.editor.run(if unit is .Word { .SelectWord { at } } else { .SelectLine { at } })
     let (start, end) = p.editor.selection()
     let (anchor, head) = if start < from { (to, start) } else { (from, std.num.max(end, to)) }
-    let _ = p.editor.perform(.PlaceCaret { at: anchor, select: false })
-    let _ = p.editor.perform(.PlaceCaret { at: head, select: true })
+    let _ = p.editor.run(.PlaceCaret { at: anchor, select: false })
+    let _ = p.editor.run(.PlaceCaret { at: head, select: true })
 }
 
 priv fn outside(x: f32, y: f32, view: Viewport, layout: Layout) -> bool {

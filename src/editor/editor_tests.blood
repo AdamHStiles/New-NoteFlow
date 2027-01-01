@@ -36,7 +36,7 @@ priv fn spliced(text: str, c: Change) -> str {
 }
 
 /// Runs a command, checking that the change it reports is what happened to the text.
-priv fn run(mut e: Editor, command: Command) {
+priv fn does(mut e: Editor, command: Command) {
     let old = e.text().to_owned()
     if e.run(command) is .Some(c) {
         assert spliced(old, c) == e.text() && old != e.text()
@@ -53,7 +53,7 @@ priv fn after_none(marked: str, command: Command) -> bool {
 
 priv fn after_with(marked: str, move options: Options, command: Command) -> str {
     let e = ed_with(marked, move options)
-    run(mut e, command)
+    does(mut e, command)
     show(e)
 }
 
@@ -85,7 +85,7 @@ test "inserted CRLF and CR become LF and NUL is dropped" {
     assert after("|", ins("a\r\nb\rc\0d\n\r")) == "a\nb\ncd\n\n|"
     assert after_none("ab|", ins("\0"))
     let e = ed("|")
-    run(mut e, ins("x\r\ny\r\n"))
+    does(mut e, ins("x\r\ny\r\n"))
     assert e.line_count() == 3 && e.line_range(1) == (2, 3) && e.line_range(2) == (4, 4)
 }
 
@@ -144,7 +144,7 @@ test "backspace in leading spaces goes back to the indent stop" {
     // A mark typed by someone else joins the space before the cursor into one character.
     let e = ed(" |x")
     assert (try e.apply([change(1, 0, "\u{301}")])).is_ok()
-    run(mut e, del(.Left))
+    does(mut e, del(.Left))
     assert e.text() == "\u{301}x" && e.caret() == 0
     assert after_with("    |", Options { tab_width: 2 }, del(.Left)) == "  |"
 }
@@ -171,17 +171,17 @@ test "movement goes by what is seen as one character" {
     for g in ["e\u{301}", "👨‍👩‍👧", "👍🏽", "🇬🇧", "日"] {
         let text = "a${g}b"
         let e = Editor.new(text, Options {})
-        run(mut e, mv(.Right))
-        run(mut e, mv(.Right))
+        does(mut e, mv(.Right))
+        does(mut e, mv(.Right))
         assert e.caret() == 1 + g.len()
-        run(mut e, mv(.Left))
+        does(mut e, mv(.Left))
         assert e.caret() == 1
-        run(mut e, del(.Right))
+        does(mut e, del(.Right))
         assert e.text() == "ab"
         let back = ed_with(text, Options {})
-        run(mut back, mv(.TextEnd))
-        run(mut back, mv(.Left))
-        run(mut back, del(.Left))
+        does(mut back, mv(.TextEnd))
+        does(mut back, mv(.Left))
+        does(mut back, del(.Left))
         assert back.text() == "ab"
     }
 }
@@ -226,20 +226,20 @@ test "line start goes to the indentation first, then to the very start" {
 
 test "up and down remember the column across short lines" {
     let e = ed("abcde|f\nx\n\nabcdefgh")
-    run(mut e, mv(.Down))
+    does(mut e, mv(.Down))
     assert show(e) == "abcdef\nx|\n\nabcdefgh"
-    run(mut e, mv(.Down))
-    run(mut e, mv(.Down))
+    does(mut e, mv(.Down))
+    does(mut e, mv(.Down))
     assert show(e) == "abcdef\nx\n\nabcde|fgh"
-    run(mut e, mv(.Up))
-    run(mut e, mv(.Up))
-    run(mut e, mv(.Up))
+    does(mut e, mv(.Up))
+    does(mut e, mv(.Up))
+    does(mut e, mv(.Up))
     assert show(e) == "abcde|f\nx\n\nabcdefgh"
     // Any other command forgets the column.
-    run(mut e, mv(.Down))
-    run(mut e, mv(.Left))
-    run(mut e, mv(.Down))
-    run(mut e, mv(.Down))
+    does(mut e, mv(.Down))
+    does(mut e, mv(.Left))
+    does(mut e, mv(.Down))
+    does(mut e, mv(.Down))
     assert show(e) == "abcdef\nx\n\n|abcdefgh"
 }
 
@@ -370,7 +370,7 @@ test "a bad change is refused and nothing happens" {
 priv fn accented(command: Command) -> str {
     let e = ed("ae|b")
     assert (try e.apply([change(2, 0, "\u{301}")])).is_ok() && e.caret() == 2
-    run(mut e, command)
+    does(mut e, command)
     show(e)
 }
 
@@ -390,7 +390,7 @@ test "a combining mark typed by someone else leaves the cursor inside a characte
 test "the cursor between the halves of a flag moves to the end of that flag" {
     let e = ed("🇬🇧🇫🇷")
     let _ = e.run(.PlaceCaret { at: 4, select: false })
-    run(mut e, mv(.Right))
+    does(mut e, mv(.Right))
     assert e.caret() == 8
 }
 
@@ -417,12 +417,12 @@ test "the highlighter hears of changes last first, by line" {
 
 test "the remembered column lasts until others move the cursor sideways" {
     let e = ed("abcd|\nx\nabcdefgh")
-    run(mut e, mv(.Down))
+    does(mut e, mv(.Down))
     assert (try e.apply([change(0, 0, "zz\n")])).is_ok()
-    run(mut e, mv(.Down))
+    does(mut e, mv(.Down))
     assert show(e) == "zz\nabcd\nx\nabcd|efgh"
-    run(mut e, mv(.Up))
+    does(mut e, mv(.Up))
     assert (try e.apply([change(8, 0, "y")])).is_ok()
-    run(mut e, mv(.Down))
+    does(mut e, mv(.Down))
     assert show(e) == "zz\nabcd\nyx\nab|cdefgh"
 }

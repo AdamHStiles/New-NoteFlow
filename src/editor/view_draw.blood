@@ -152,6 +152,14 @@ struct Frame {
     runs: Vec<Run> = []
 }
 
+/// The end of the character at `at`, which starts at `column`, and the column after it.
+priv fn Editor.step(e: Editor, at: u64, column: u64) -> (u64, u64) {
+    let b = e.text().byte(at)
+    if b >= ' ' && b < 0x7F && (at + 1 == e.text().len() || e.text().byte(at + 1) < 0x80) { return (at + 1, column + 1) }
+    let next = std.text.next_grapheme(e.text(), at)
+    (next, column + e.cells(e.text()[at..next], column))
+}
+
 /// The column of `at` on `line`, or `limit` when it is further right than that.
 priv fn Editor.column_up_to(e: Editor, line: u64, at: u64, limit: u64) -> u64 {
     if at > e.at_column(line, limit) { limit } else { std.num.min(e.column_of(at), limit) }
@@ -228,7 +236,7 @@ priv fn Pane.line_runs(p: Pane, line: u64, y: f32, layout: Layout, mut out: Vec<
         let tone: syntax.Tone = if span < spans.len() { spans[span].tone } else { .Plain }
         let byte = e.text().byte(at)
         let shows = column >= p.left && after <= right && byte > ' ' && byte != 0x7F
-        let plain = byte >= ' ' && byte < 0x7F
+        let plain = next == at + 1 && byte >= ' ' && byte < 0x7F
         // A mark that takes no cell stays with the character under it.
         let joins = width == 0 && !text.is_empty()
         if !joins && (!shows && byte != ' ' || !plain || alone || tone != ink) {

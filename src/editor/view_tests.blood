@@ -19,7 +19,7 @@ struct Bench {
 fn open(text: str) -> Bench { Bench { p: Pane.new(Editor.new(text, Options {})), clip: Clipboard.new(0) } }
 
 /// `n` lines, each "line NNNNNN".
-fn numbered(n: u64) -> str {
+fn numbered_lines(n: u64) -> str {
     let s = ""
     for i in 0..n {
         if i > 0 { s.push("\n") }
@@ -252,7 +252,7 @@ test "dragging selects, by word or line after a double or triple click" {
 
 test "dragging past an edge scrolls on each tick until the button is let go" {
     provide { ui.WindowHost } {
-        let b = open(numbered(100))
+        let b = open(numbered_lines(100))
         b.press(2, 0, 1, NONE)
         b.move_to(60.0, 130.0)
         assert b.ticks == 1
@@ -308,7 +308,7 @@ test "the wheel scrolls both ways within limits and does not move the caret" {
     provide { ui.WindowHost } {
         let long = "x"
         for _ in 0..8 { long.push(long.clone()) }
-        let text = numbered(30)
+        let text = numbered_lines(30)
         text.push("\n")
         text.push(long)
         let b = open(text)
@@ -332,7 +332,7 @@ test "the wheel scrolls both ways within limits and does not move the caret" {
 
 test "the scrollbar can be clicked and dragged" {
     provide { ui.WindowHost } {
-        let b = open(numbered(110))
+        let b = open(numbered_lines(110))
         let _ = b.event(.Down { button: .Left, clicks: 1 }, 445.0, 5.0, NONE)
         assert b.p.top_line() == 0
         b.move_to(445.0, 43.0)
@@ -348,7 +348,7 @@ test "the scrollbar can be clicked and dragged" {
 
 test "the caret is followed after moving and typing, but not after scrolling" {
     provide { ui.WindowHost } {
-        let b = open(numbered(100))
+        let b = open(numbered_lines(100))
         let _ = b.key(.End, CTRL)
         assert b.p.top_line() == 90
         b.wheel(-1200.0, NONE)
@@ -369,7 +369,7 @@ test "the caret is followed after moving and typing, but not after scrolling" {
 
 test "Page Down and Page Up move a screen" {
     provide { ui.WindowHost } {
-        let b = open(numbered(100))
+        let b = open(numbered_lines(100))
         let _ = b.key(.PageDown, NONE)
         assert b.p.top_line() == 9
         assert b.p.editor.line_of(b.caret()) == 9
@@ -386,7 +386,7 @@ test "Page Down and Page Up move a screen" {
 
 test "changes from elsewhere leave the visible lines and the caret where they are" {
     provide { ui.WindowHost } {
-        let b = open(numbered(100))
+        let b = open(numbered_lines(100))
         b.wheel(1200.0, NONE)
         b.press(2, 5, 1, NONE)
         b.release()
@@ -471,7 +471,7 @@ test "the current line and line numbers stay put when scrolled sideways" {
 
 test "only the lines and columns on screen are painted, however large the file" {
     provide { ui.WindowHost } {
-        let b = open(numbered(150000))
+        let b = open(numbered_lines(150000))
         // At the start, where every line is still below.
         assert b.p.frame(VIEW).runs.len() <= 33
         let _ = b.key(.End, CTRL)
@@ -524,7 +524,7 @@ fn app_send(mut a: App, mut w: ui.Scene<Msg>, mut sh: ui.Window, move input: ui.
 
 test "in a ui scene, clicks, text, keys and the wheel reach the pane" {
     provide { ui.WindowHost } {
-        let a = App { p: Pane.new(Editor.new(numbered(150000), Options {})) }
+        let a = App { p: Pane.new(Editor.new(numbered_lines(150000), Options {})) }
         let w = ui.Scene.open_in<Msg>(1, 64, 600.0, 400.0)
         let sh = ui.Window.headless(.Dark)
         let _ = w.step_with(a, mut sh, ui.OutlineText {}, app_draw)
