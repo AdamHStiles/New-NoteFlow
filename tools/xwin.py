@@ -10,6 +10,7 @@
   xwin.py TITLE type TEXT
   xwin.py TITLE key NAME [ctrl] [shift]   (X11 key names: Return, BackSpace, Left, z)
 
+TITLE@2 is the second oldest window with that title.
 Start the app with WAYLAND_DISPLAY unset, or it opens a Wayland window this cannot find.
 """
 import ctypes as C
@@ -59,13 +60,13 @@ SHIFT, CTRL, BUTTON1 = 1, 4, 256
 
 
 def find(d, w, title):
+    """Every window with this title, oldest first."""
     name = C.c_char_p()
     X.XFetchName(d, w, C.byref(name))
-    if name.value and name.value.decode(errors="replace") == title:
-        return w
+    found = [w] if name.value and name.value.decode(errors="replace") == title else []
     root, parent, kids, n = W(), W(), C.POINTER(W)(), U()
     X.XQueryTree(d, w, C.byref(root), C.byref(parent), C.byref(kids), C.byref(n))
-    return next((f for i in range(n.value) if (f := find(d, kids[i], title))), None)
+    return sorted(found + [f for i in range(n.value) for f in find(d, kids[i], title)])
 
 
 def send(d, w, kind, mask, x=0, y=0, state=0, detail=0):
@@ -97,7 +98,9 @@ def main():
     d = X.XOpenDisplay(None)
     if not d:
         sys.exit("cannot open the X11 display")
-    w = find(d, X.XDefaultRootWindow(d), title)
+    title, _, nth = title.partition("@")
+    found = find(d, X.XDefaultRootWindow(d), title)
+    w = found[int(nth or 1) - 1] if len(found) >= int(nth or 1) else None
     if not w:
         sys.exit(f"no X11 window titled {title!r}")
     if verb == "shot":

@@ -1,0 +1,511 @@
+/// What the app does, apart from drawing it and talking to the network.
+namespace app
+
+pub enum Msg {
+    // Before joining.
+    Creating { on: bool }
+    Server { text: str }
+    RoomName { text: str }
+    Link { text: str }
+    Name { text: str }
+    Password { change: ui.FieldChange }
+    Start
+    Leave
+    // In a room.
+    Pick { file: u64 }
+    Code { file: u64, msg: editor.Msg }
+    Draft { text: str }
+    Say
+    OlderChat { by: i64 }
+    CopyLink
+    // Files on this computer.
+    AskFile
+    AskSave
+    Path { text: str }
+    Entry { name: str, folder: bool }
+    UsePath
+    ClosePanel
+    // Everything else.
+    Light
+    Hush { turn: u64 }
+    Network
+    Tick
+    Close
+}
+
+/// What the first screen holds.
+pub struct Form {
+    pub creating: bool = true
+    pub server: str = "ws://127.0.0.1:8080"
+    pub room_name: str = ""
+    pub link: str = ""
+    pub name: str = ""
+    pub password: Secret = Secret {}
+    pub problem: str = ""
+}
+
+pub struct Visit {
+    pub session: client.Session
+    pub url: core.RoomUrl
+    /// Has been let in at least once.
+    pub inside: bool = false
+    pub panes: Map<u64, editor.Pane> = Map.new()
+    pub shown: Option<u64> = .None
+    pub draft: str = ""
+    /// Messages scrolled back from the latest.
+    pub back: u64 = 0
+    /// The name of a file just shared, to open once it is in the room.
+    priv awaited: str = ""
+}
+
+/// Choosing a file on this computer.
+pub struct Panel {
+    pub saving: bool
+    pub path: str
+    pub entries: Vec<std.sys.DirEntry>
+    pub problem: str = ""
+    /// The file that saving again will replace.
+    pub replaces: str = ""
+}
+
+pub struct App {
+    pub form: Form
+    pub visit: Option<Visit>
+    pub panel: Option<Panel>
+    pub note: str
+    priv notes: u64
+    pub light: bool
+    pub home: str
+    /// Seconds from UTC to the time here.
+    pub zone: i64
+    /// The number of the connection in use.
+    priv turn: u64
+    /// Quit by then, saved or not.
+    priv closing: Option<u64>
+}
+
+priv const SECOND: u64 = 1_000_000_000
+priv const ANY_ROOM: str = "00000000000000000000000000"
+const MAX_ENTRIES: u64 = 200
+
+pub fn App.new(home: str, zone: i64) -> App {
+    App { form: Form {}, visit: .None, panel: .None, note: "", notes: 0, light: false, home: home.clone(), zone, turn: 0, closing: .None }
+}
+
+/// Whether time has to pass for the next thing to happen.
+pub fn App.is_waiting(a: App) -> bool {
+    a.closing.is_some() || (if a.visit is .Some(v) { !(v.session.status() is .Online) } else { false })
+}
+
+pub fn App.update(mut a: App, move msg: Msg, line: client.Line, mut clip: editor.Clipboard, mut cmds: ui.Cmds<Msg>)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, ui.WindowHost } {
+    match move msg {
+        .Creating { on } => {
+            a.form.creating = on
+            a.form.problem = ""
+        },
+        .Server { text } => a.form.server = text,
+        .RoomName { text } => a.form.room_name = text,
+        .Link { text } => a.form.link = text,
+        .Name { text } => a.form.name = text,
+        .Password { change } => a.form.password.change(change),
+        .Start => a.start(),
+        .Leave => a.leave(line),
+        .Pick { file } => a.pick(file, mut cmds),
+        .Code { file, msg: m } => a.code(file, move m, mut clip, mut cmds),
+        .Draft { text } => a.with_visit { mut v => v.draft = text.clone() },
+        .Say => a.say(mut cmds),
+        .OlderChat { by } => a.with_visit { mut v =>
+            let most = v.session.messages().len() - std.num.min(v.session.messages().len(), 1)
+            v.back = if by > 0 { std.num.min(v.back + by.to_u64(), most) } else { v.back - std.num.min(v.back, (-by).to_u64()) }
+        },
+        .CopyLink => if a.link() is .Some(link) {
+            a.say_note(if clip.write(link) { "Link copied. Whoever you send it to also needs the password." } else { link.clone() }, mut cmds)
+        },
+        .AskFile => a.ask(false, mut cmds),
+        .AskSave => a.ask(true, mut cmds),
+        .Path { text } => a.look(text),
+        .Entry { name, folder } => a.enter(name, folder, mut cmds),
+        .UsePath => a.use_path(mut cmds),
+        .ClosePanel => a.panel = .None,
+        .Light => a.light = !a.light,
+        .Hush { turn } => if turn == a.notes { a.note = "" },
+        .Network | .Tick => {},
+        .Close => if a.closing.is_none() { a.closing = .Some(std.sys.Clock.now() + 3 * SECOND) },
+    }
+    a.sync(line, mut cmds)
+    if a.may_quit(std.sys.Clock.now()) { cmds.quit() }
+}
+
+/// Once closed, what was just typed gets a moment to reach the server.
+fn App.may_quit(a: App, now: u64) -> bool { if a.closing is .Some(by) { a.is_saved() || now >= by } else { false } }
+
+fn App.is_saved(a: App) -> bool { if a.visit is .Some(v) { v.session.is_saved() } else { true } }
+
+priv fn App.with_visit(mut a: App, body: (mut Visit) -> ()) {
+    let .Some(v) = a.visit.take() else { return }
+    body(mut v)
+    a.visit = .Some(move v)
+}
+
+priv fn App.say_note(mut a: App, text: str, mut cmds: ui.Cmds<Msg>) {
+    a.note = text.clone()
+    a.notes += 1
+    cmds.after(std.time.seconds(8), .Hush { turn: a.notes })
+}
+
+/// The link to send to others. `.None` until the room exists.
+pub fn App.link(a: App) -> Option<str> {
+    let .Some(v) = a.visit else { return .None }
+    if v.session.room().is_empty() { return .None }
+    try core.RoomUrl { room: v.session.room().to_owned(), ..v.url.clone() }.to_str()
+}
+
+// Joining.
+
+priv fn App.start(mut a: App) {
+    if a.visit.is_some() { return }
+    a.form.problem = a.begin() ?? ""
+}
+
+/// Starts joining, or returns what is wrong with the form.
+priv fn App.begin(mut a: App) -> Option<str> {
+    let name: Option<str> = try core.clean_display_name(a.form.name)
+    let password: Option<str> = try core.clean_password(a.form.password.expose())
+    let url: Option<core.RoomUrl> = .None
+    let room_name: Option<str> = .None
+    if a.form.creating {
+        let server = a.form.server.trim().clone()
+        while server.ends_with("/") { server = server[0..server.len() - 1].clone() }
+        url = try core.RoomUrl.parse("$server/r/$ANY_ROOM")
+        if url.is_none() { return .Some("The server address should look like wss://notes.example.com. Plain ws:// only works for a server on this computer.") }
+        room_name = try core.clean_room_name(a.form.room_name)
+        if room_name.is_none() { return .Some("Give the room a name, up to 100 characters.") }
+    } else {
+        url = try core.RoomUrl.parse(a.form.link)
+        if url.is_none() { return .Some("That is not a room link. It should look like wss://notes.example.com/r/ and then 26 letters and digits.") }
+    }
+    let .Some(n) = name else { return .Some("Pick a display name, up to 40 characters and without emoji.") }
+    let .Some(p) = password else { return .Some("The password needs at least 8 characters.") }
+    let .Some(u) = url else { return .None }
+    let session = if room_name is .Some(r) { client.Session.create(r, p, n) } else { client.Session.join(u.room, p, n) }
+    a.visit = .Some(Visit { session: move session, url: u.clone() })
+    // Whatever an earlier connection still has to say is not for this room.
+    a.turn += 1
+    .None
+}
+
+priv fn App.leave(mut a: App, line: client.Line) {
+    line.hang_up()
+    a.turn += 1
+    a.visit = .None
+    a.panel = .None
+}
+
+// The network.
+
+priv fn App.sync(mut a: App, line: client.Line, mut cmds: ui.Cmds<Msg>) needs { std.sys.Net, std.sys.Clock } {
+    let events = line.take(a.turn)
+    let .Some(v) = a.visit.take() else { return }
+    let now = std.sys.Clock.now()
+    for e in events {
+        match e {
+            .Open => v.session.connected(),
+            .Text { text } => v.session.heard(text, now),
+            .Lost => v.session.lost(now),
+        }
+    }
+    v.session.tick(now)
+    for f in v.session.files() {
+        if f.name == v.awaited {
+            v.awaited = ""
+            v.pick(f.id, mut cmds)
+            break
+        }
+    }
+    // Last of all that asks for work, as nothing may happen for a long time after this.
+    loop {
+        let work = v.session.take_work()
+        if work.is_empty() { break }
+        for w in work {
+            match w {
+                .Connect => {
+                    a.turn += 1
+                    line.connect(a.turn, v.url)
+                },
+                .Send { text } => line.send(text),
+                .Disconnect => {
+                    line.hang_up()
+                    a.turn += 1
+                    v.session.lost(now)
+                },
+            }
+        }
+    }
+    for n in v.session.take_news() {
+        match n {
+            .FileReady { file } => {
+                let first = !v.panes.contains(file)
+                v.show_file(file)
+                if first && v.shown == .Some(file) && a.panel.is_none() { cmds.focus(middle("code$file")) }
+            },
+            .Edited { file, edit } => v.show_edit(file, edit),
+            .EditsLost { .. } => a.say_note("Some of your latest typing did not fit with other people's changes and was lost.", mut cmds),
+            .Problem { why } => {
+                // Or a file someone else shared under the same name would open.
+                v.awaited = ""
+                a.say_note(explain(why), mut cmds)
+            },
+        }
+    }
+    match v.session.status() {
+        .Online => if !v.inside {
+            v.inside = true
+            a.form.password.clear()
+            a.form.problem = ""
+        },
+        .Refused { why } => {
+            a.form.problem = explain(why)
+            a.leave(line)
+            return
+        },
+        .Offline { .. } => if !v.inside {
+            a.form.problem = "Cannot reach the server. Check the address and your connection."
+            a.leave(line)
+            return
+        },
+        .Joining => {},
+    }
+    a.visit = .Some(move v)
+}
+
+fn explain(why: core.Refusal) -> str {
+    match why {
+        .Protocol => "This server needs a different version of NoteFlow.",
+        .WrongRoomOrPassword => "No such room, or the password is wrong.",
+        .TryLater { seconds } => "The server is busy. Try again in $seconds seconds.",
+        .BadRoomName => "The server does not accept that room name.",
+        .BadPassword => "The server does not accept that password.",
+        .BadDisplayName => "The server does not accept that display name.",
+        .BadFileName => "The server does not accept that file name.",
+        .FileNameTaken => "The room already has a file with that name.",
+        .FileTooLarge => "Files can be up to 5 MB.",
+        .TooManyFiles => "The room cannot hold more files.",
+        .NotText => "Only text files can be shared.",
+        .NoSuchFile => "That file is not in the room.",
+        .NotInRoom | .BadMessage | .OutOfSync { .. } => "Something went wrong between this app and the server.",
+        .ServerTrouble => "The server could not save that. Try again.",
+    }
+}
+
+// Files and editing.
+
+priv fn middle(key: str) -> ui.Id { ui.key("root").child("room").child("middle").child(key) }
+
+priv fn App.pick(mut a: App, file: u64, mut cmds: ui.Cmds<Msg>) {
+    a.panel = .None
+    a.with_visit { mut v => v.pick(file, mut cmds) }
+}
+
+priv fn Visit.pick(mut v: Visit, file: u64, mut cmds: ui.Cmds<Msg>) {
+    v.shown = .Some(file)
+    v.session.open(file)
+    if v.panes.contains(file) { cmds.focus(middle("code$file")) }
+}
+
+fn Visit.file_name(v: Visit, file: u64) -> str {
+    for f in v.session.files() { if f.id == file { return f.name.clone() } }
+    ""
+}
+
+priv fn Visit.show_file(mut v: Visit, file: u64) {
+    let .Some(text) = v.session.text(file) else { return }
+    let caret = if v.panes.get_view(file) is .Some(old) { old.editor.caret() } else { 0 }
+    let pane = editor.Pane.new(editor.Editor.new(text, editor.Options { file_name: v.file_name(file) }))
+    let _ = pane.editor.run(.PlaceCaret { at: caret, select: false })
+    v.panes.insert(file, move pane)
+}
+
+priv fn changes(edit: core.Edit) -> Vec<editor.Change> {
+    let out: Vec<editor.Change> = []
+    for s in edit.splices() { out.push(editor.Change { at: s.at, delete: s.delete, insert: s.insert.clone() }) }
+    out
+}
+
+priv fn Visit.show_edit(mut v: Visit, file: u64, edit: core.Edit) {
+    let fits = true
+    let _ = v.panes.modify(file) { mut p =>
+        let done: Result<(), editor.BadChange> = try p.apply(changes(edit))
+        fits = done.is_ok()
+    }
+    if !fits { v.show_file(file) }
+}
+
+priv fn App.code(mut a: App, file: u64, move msg: editor.Msg, mut clip: editor.Clipboard, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost } {
+    let .Some(v) = a.visit.take() else { return }
+    let .Some(p) = v.panes.remove(file) else {
+        a.visit = .Some(move v)
+        return
+    }
+    let reply = p.update(move msg, mut clip, mut cmds) { move m => Msg.Code { file, msg: m } }
+    let len = p.editor.text().len()
+    v.panes.insert(file, move p)
+    let refused = false
+    match reply {
+        .Quiet => {},
+        .Changed { change: c } => {
+            let edit: Option<core.Edit> = try core.Edit.new(len + c.delete - c.insert.len(), [core.Splice { at: c.at, delete: c.delete, insert: c.insert.clone() }])
+            refused = if edit is .Some(e) { !v.session.edit(file, e) } else { true }
+            // Back to what the session has, so that the two never differ.
+            if refused { v.show_file(file) }
+        },
+        .Undo => if v.session.undo(file) is .Some(e) { v.show_own(file, e) },
+        .Redo => if v.session.redo(file) is .Some(e) { v.show_own(file, e) },
+    }
+    a.visit = .Some(move v)
+    if refused { a.say_note("Files can be up to 5 MB, so that was not added.", mut cmds) }
+}
+
+/// Shows an undo or redo, and goes to where it happened.
+priv fn Visit.show_own(mut v: Visit, file: u64, edit: core.Edit) {
+    v.show_edit(file, edit)
+    let at: u64 = 0
+    // Where the last splice ends, once those before it have moved it.
+    let added: u64 = 0
+    let removed: u64 = 0
+    for s in edit.splices() {
+        added += s.insert.len()
+        at = s.at + added - removed
+        removed += s.delete
+    }
+    let _ = v.panes.modify(file) { mut p =>
+        let _ = p.editor.run(.PlaceCaret { at, select: false })
+        p.reveal()
+    }
+}
+
+// Chat.
+
+priv fn App.say(mut a: App, mut cmds: ui.Cmds<Msg>) {
+    let problem = ""
+    a.with_visit { mut v =>
+        let text: Option<str> = try core.clean_chat(v.draft)
+        if text is .Some(t) {
+            if v.session.chat(t) {
+                v.draft = ""
+                v.back = 0
+            } else {
+                problem = "You are offline. Send it again once you are back online."
+            }
+        } else if !v.draft.trim().is_empty() {
+            problem = "That message is too long."
+        }
+    }
+    if !problem.is_empty() { a.say_note(problem, mut cmds) }
+}
+
+// Files on this computer.
+
+priv fn App.ask(mut a: App, saving: bool, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    let .Some(v) = a.visit else { return }
+    let path = "${a.home}/"
+    if saving {
+        let .Some(file) = v.shown else { return }
+        path.push(v.file_name(file))
+    }
+    a.panel = .Some(Panel { saving, path: "", entries: [] })
+    a.look(path)
+    cmds.focus(middle("panel").child("path"))
+}
+
+/// Lists what the typed path could lead to.
+priv fn App.look(mut a: App, path: str) needs { std.sys.Fs } {
+    let .Some(p) = a.panel.take() else { return }
+    let (folder, start) = split(path)
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(if folder.is_empty() { "." } else { folder })
+    let found: Vec<std.sys.DirEntry> = []
+    let wanted = std.text.ascii_lower_str(start)
+    for e in listed ?? [] {
+        if e.name.starts_with(".") && !start.starts_with(".") { continue }
+        // When saving, what was typed is the new file's name, and only folders help.
+        let helps = if p.saving { e.kind is .Dir } else { std.text.ascii_lower_str(e.name).starts_with(wanted) }
+        if helps { found.push(e.clone()) }
+    }
+    found.sort_by { x, y =>
+        let (fx, fy) = (x.kind is .Dir, y.kind is .Dir)
+        if fx != fy { if fx { .Less } else { .Greater } } else { std.text.ascii_lower_str(x.name).cmp(std.text.ascii_lower_str(y.name)) }
+    }
+    found.truncate(MAX_ENTRIES)
+    a.panel = .Some(Panel { saving: p.saving, path: path.clone(), entries: found })
+}
+
+/// The folder with its slash, and the rest.
+priv fn split(path: str) -> (str, str) {
+    let cut: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { cut = i + 1 } }
+    (path[0..cut].clone(), path[cut..path.len()].clone())
+}
+
+priv fn App.enter(mut a: App, name: str, folder: bool, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    let .Some(p) = a.panel else { return }
+    let (at, typed) = split(p.path)
+    if folder {
+        // Keep the file name while looking for a place to save it.
+        a.look(if p.saving { "$at$name/$typed" } else { "$at$name/" })
+        cmds.focus(middle("panel").child("path"))
+        return
+    }
+    a.look("$at$name")
+    a.use_path(mut cmds)
+}
+
+priv fn App.use_path(mut a: App, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    let .Some(p) = a.panel.take() else { return }
+    if !p.saving && p.entries.len() == 1 && !p.path.ends_with("/") && !p.path.ends_with("/${p.entries[0].name}") {
+        // The only thing that what was typed can mean.
+        let only = p.entries[0].clone()
+        a.panel = .Some(move p)
+        a.enter(only.name, only.kind is .Dir, mut cmds)
+        return
+    }
+    let problem = if p.saving { a.save(mut p) } else { a.add(p.path) }
+    if problem.is_empty() {
+        if p.saving { a.say_note("Saved to ${p.path}", mut cmds) }
+        return
+    }
+    p.problem = problem
+    a.panel = .Some(move p)
+}
+
+/// Shares a file with the room. Returns what went wrong, or nothing.
+priv fn App.add(mut a: App, path: str) -> str needs { std.sys.Fs } {
+    let (_, file_name) = split(path)
+    let name: Option<str> = try core.clean_file_name(file_name)
+    let .Some(n) = name else { return "Choose a file." }
+    let found: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    let .Some(stat) = found else { return "Cannot find that file." }
+    if !(stat.kind is .File) { return "Choose a file." }
+    if stat.len > core.MAX_FILE { return "Files can be up to 5 MB." }
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = read else { return "Only UTF-8 text files can be shared." }
+    let text: Option<str> = try core.clean_file_text(raw)
+    let .Some(t) = text else { return "Only UTF-8 text files can be shared." }
+    let problem = ""
+    a.with_visit { mut v =>
+        if v.session.add_file(n, t) { v.awaited = n.clone() } else { problem = "You are offline. Try again once you are back online." }
+    }
+    problem
+}
+
+priv fn App.save(mut a: App, mut p: Panel) -> str needs { std.sys.Fs } {
+    let .Some(v) = a.visit else { return "" }
+    let text = v.session.text(v.shown ?? 0) ?? return "That file has not arrived yet."
+    let (_, file_name) = split(p.path)
+    if file_name.is_empty() { return "Type a file name after the folder." }
+    if p.replaces != p.path && (std.sys.Fs.exists(p.path) ?? false) {
+        p.replaces = p.path.clone()
+        return "There is already a file with that name. Press Save again to replace it."
+    }
+    let saved = try std.sys.write_text(p.path, text)
+    if saved.is_ok() { "" } else { "Cannot save there." }
+}

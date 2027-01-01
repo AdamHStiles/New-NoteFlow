@@ -1,0 +1,370 @@
+namespace app
+
+/// One person's window, without a screen. Everything goes in through real clicks and keys.
+struct Seat {
+    w: Window
+    scene: ui.Scene<Msg>
+    shell: ui.FakeShell
+}
+
+struct Window {
+    a: App
+    clip: editor.Clipboard
+    heard: Vec<Msg> = []
+    /// What the last message handled asks of the window.
+    out: Option<ui.Cmds<Msg>> = .None
+}
+
+fn seat(home: str) -> Seat {
+    let scene = ui.Scene.open<Msg>(64, 1100.0, 700.0)
+    scene.prefer(.Instant)
+    Seat { w: Window { a: App.new(home, 0), clip: editor.Clipboard.new(0) }, scene: move scene, shell: ui.FakeShell {} }
+}
+
+/// What the window does with a message: keep it, as `settle` has the network and this has not.
+fn Window.on(mut w: Window, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if w.out.take() is .Some(out) { return out }
+    w.heard.push(move msg)
+    cmds
+}
+
+fn Seat.input(mut s: Seat, ev: ui.Input, line: client.Line) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, ui.WindowHost } {
+    s.scene.input_with(mut s.w, ev, { w, mut v => w.a.draw(mut v) }, { mut w, move m, move cmds => w.on(move m, move cmds) })
+    s.settle(line)
+}
+
+fn Seat.send(mut s: Seat, move msg: Msg, line: client.Line) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, ui.WindowHost } {
+    s.w.heard.push(move msg)
+    s.settle(line)
+}
+
+fn Seat.settle(mut s: Seat, line: client.Line) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, ui.WindowHost } {
+    while !s.w.heard.is_empty() {
+        for m in std.mem.take(mut s.w.heard) {
+            let cmds = ui.Cmds.new<Msg>()
+            s.w.a.update(m.clone(), line, mut s.w.clip, mut cmds)
+            s.w.out = .Some(move cmds)
+            ui.dispatch_with(mut s.scene, mut s.w, .Tick, { w, mut v => w.a.draw(mut v) }, { mut w, move m, move cmds => w.on(move m, move cmds) })
+        }
+    }
+    s.paint()
+}
+
+fn Seat.paint(mut s: Seat) { let _ = s.scene.step_with(s.w, mut s.shell, ui.OutlineText {}) { w, mut v => w.a.draw(mut v) } }
+
+/// The thing at a path such as "first/card/start".
+fn at(path: str) -> ui.Id {
+    let id = ui.key("root")
+    for part in path.split("/") { id = id.child(part) }
+    id
+}
+
+fn Seat.has(s: Seat, path: str) -> bool { s.scene.rect_of(at(path)).is_some() }
+
+/// Presses the middle of a thing. False when it is not on screen.
+fn Seat.click(mut s: Seat, path: str, line: client.Line) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Fs, ui.WindowHost } {
+    let .Some(r) = s.scene.rect_of(at(path)) else { return false }
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    s.input(.Down { x, y }, line)
+    s.input(.Up { x, y }, line)
+    true
+}
+
+fn Seat.types(mut s: Seat, text: str, line: client.Line) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, ui.WindowHost } {
+    s.input(.Commit { text: text.clone() }, line)
+}
+
+fn Seat.key(mut s: Seat, key: ui.KeyIn, mods: ui.Mods, line: client.Line) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, ui.WindowHost } {
+    s.input(.Key { key, mods }, line)
+}
+
+fn Seat.visit(s: Seat) -> Option<Visit> { s.w.a.visit.clone() }
+
+/// What the editor on screen shows.
+fn Seat.shown(s: Seat) -> str {
+    let .Some(v) = s.w.a.visit else { return "" }
+    let .Some(p) = v.panes.get_view(v.shown ?? 0) else { return "" }
+    p.editor.text().to_owned()
+}
+
+fn Seat.inside(s: Seat) -> bool { if s.w.a.visit is .Some(v) { v.inside } else { false } }
+
+fn Seat.online(s: Seat) -> bool { if s.w.a.visit is .Some(v) { v.inside && v.session.status() is .Online } else { false } }
+
+fn Seat.people(s: Seat) -> u64 { if s.w.a.visit is .Some(v) { v.session.people() } else { 0 } }
+
+/// Messages as "sender: text", joined by "|".
+fn Seat.talk(s: Seat) -> str {
+    let .Some(v) = s.w.a.visit else { return "" }
+    let out: Vec<str> = []
+    for m in v.session.messages() { out.push("${m.sender}: ${m.text}") }
+    std.text.join(out, "|")
+}
+
+fn Seat.file_names(s: Seat) -> str {
+    let .Some(v) = s.w.a.visit else { return "" }
+    let out: Vec<str> = []
+    for f in v.session.files() { out.push(f.name.clone()) }
+    std.text.join(out, "|")
+}
+
+struct Table {
+    ann: Seat
+    bob: Seat
+    port: u16
+}
+
+/// Wakes each window only when the real one would wake, until `done`. Gives up after 20 seconds.
+fn Table.wait(mut t: Table, l1: client.Line, l2: client.Line, done: Table -> bool) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, ui.WindowHost } {
+    let fine: Option<bool> = try {
+        let poll = std.sys.Poll.open()?
+        defer { let _ = (try std.sys.Poll.close(mut poll)).is_ok() }
+        std.sys.Poll.register(mut poll, l1.bell(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register(mut poll, l2.bell(), std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
+        let by = std.sys.Clock.now() + 20 * SECOND
+        let ticked = std.sys.Clock.now()
+        let ready: Vec<std.sys.PollEvent> = []
+        while !done(t) && std.sys.Clock.now() < by {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(SECOND / 10))?
+            for e in ready { if e.token.raw == 1 { t.ann.send(.Network, l1) } else { t.bob.send(.Network, l2) } }
+            if std.sys.Clock.now() - ticked < SECOND / 4 { continue }
+            ticked = std.sys.Clock.now()
+            if t.ann.w.a.is_waiting() { t.ann.send(.Tick, l1) }
+            if t.bob.w.a.is_waiting() { t.bob.send(.Tick, l2) }
+        }
+        done(t)
+    }
+    fine ?? false
+}
+
+fn serve_on(path: str, port: u16, ports: std.sync.Channel<u16>, stop: std.sync.Atomic<bool>) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, socket.PeerLookup, crypto.Crypto } {
+    defer ports.close()
+    let ok: Option<()> = try {
+        provide { sql.sqlite.Open(path, .{}), store.Sqlite } {
+            let config = socket.Config {}
+            let trusted = config.max_trusted_message_bytes
+            let sockets = socket.Server.bind(std.sys.SocketAddr.localhost(port), config)?
+            defer sockets.close()
+            let _ = ports.try_send(sockets.port())
+            server.serve(mut sockets, trusted, stop)?
+        }
+    }
+    ok.is_some()
+}
+
+/// Runs the server while `body` uses it, and returns whether both went well.
+@inline
+fn while_serving(path: str, mut port: u16, body: u16 -> bool) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, socket.PeerLookup, crypto.Crypto } {
+    let ports = std.sync.Channel.new<u16>(1)
+    defer std.sync.Channel.release(move ports)
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let asked = port
+    let fine = false
+    let served = false
+    scope {
+        let running = fork { serve_on(path, asked, ports, stop) }
+        port = ports.recv() ?? 0
+        fine = body(port)
+        stop.store(true, .Release)
+        served = running.join_ok()
+    }
+    fine && served
+}
+
+/// Ann creates a room by filling in the form, and bob joins with the link she copies.
+fn Table.arrive(mut t: Table, l1: client.Line, l2: client.Line) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, ui.WindowHost } {
+    t.ann.paint()
+    t.bob.paint()
+    t.ann.w.a.form.server = "ws://127.0.0.1:${t.port}/"
+    if !t.ann.click("first/card/room/box", l1) { return false }
+    t.ann.types("Team", l1)
+    let _ = t.ann.click("first/card/password/box", l1)
+    t.ann.types("password", l1)
+    let _ = t.ann.click("first/card/name/box", l1)
+    t.ann.types("ann", l1)
+    if !t.ann.click("first/card/start", l1) { return false }
+    if !t.wait(l1, l2, { t => t.ann.inside() }) { return false }
+    if !t.ann.click("top/copy", l1) { return false }
+    let _ = t.bob.click("first/card/mode/join", l2)
+    t.bob.w.a.form.link = t.ann.w.clip.read() ?? ""
+    let _ = t.bob.click("first/card/password/box", l2)
+    t.bob.types("wrong password", l2)
+    let _ = t.bob.click("first/card/name/box", l2)
+    t.bob.types("bob", l2)
+    // ROOM-1: the link is not enough without the password.
+    t.bob.key(.Enter, ui.Mods {}, l2)
+    if !t.wait(l1, l2, { t => !t.bob.w.a.form.problem.is_empty() }) { return false }
+    if t.bob.inside() || t.bob.w.a.form.problem != "No such room, or the password is wrong." { return false }
+    let _ = t.bob.click("first/card/password/box", l2)
+    t.bob.key(.Char { ch: 'a' }, ui.Mods { cmd: true }, l2)
+    t.bob.types("password", l2)
+    t.bob.key(.Enter, ui.Mods {}, l2)
+    // ROOM-5: both see that two are here.
+    t.wait(l1, l2) { t => t.bob.inside() && t.ann.people() == 2 && t.bob.people() == 2 }
+}
+
+/// Ann shares a file from her disk, and both have it open.
+fn Table.share(mut t: Table, l1: client.Line, l2: client.Line, name: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, ui.WindowHost } {
+    if !t.ann.click("room/files/head/add", l1) { return false }
+    // The box is ready for typing, and the only match is enough.
+    t.ann.types(name[0..3].clone(), l1)
+    t.ann.key(.Enter, ui.Mods {}, l1)
+    if !t.wait(l1, l2, { t => t.bob.file_names() == name && !t.ann.shown().is_empty() }) { return false }
+    let file = if t.bob.visit() is .Some(v) { v.session.files()[0].id } else { 0 }
+    if !t.bob.click("room/files/list/file$file", l2) { return false }
+    t.wait(l1, l2) { t => t.bob.shown() == t.ann.shown() }
+}
+
+/// Runs `body` with two lines, each with its own worker.
+@inline
+fn with_lines(body: (client.Line, client.Line) -> bool) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, http.HostLookup, tls.Tls } fails { std.sys.IoError } {
+    let l1 = client.Line.new()?
+    defer l1.close()
+    let l2 = client.Line.new()?
+    defer l2.close()
+    let fine = false
+    scope {
+        let w1 = fork { l1.work() }
+        let w2 = fork { l2.work() }
+        fine = body(l1, l2)
+        l1.stop()
+        l2.stop()
+        w1.join()
+        w2.join()
+    }
+    fine
+}
+
+test "two people create, join, share, edit, undo, chat, save and leave" {
+    let fine = false
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, tls.Disabled, socket.PeerLookup, crypto.awslc.Sys, crypto.awslc.Live, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("app")?
+        defer dir.close_quiet()
+        let home = dir.path().clone()
+        std.sys.write_text("$home/hello.py", "one\ntwo\n")?
+        std.sys.write_text("$home/other.txt", "x")?
+        std.sys.write_text("$home/picture.bin", "a\0b")?
+        let port: u16 = 0
+        fine = while_serving("$home/nf.db", mut port) { p =>
+            with_lines({ l1, l2 =>
+                let t = Table { ann: seat(home), bob: seat(home), port: p }
+                everything(mut t, l1, l2, home)
+            }) ?? false
+        }
+    }
+    assert fine
+}
+
+fn step(name: str, ok: bool) -> bool needs { std.sys.Stdio } {
+    if !ok { std.sys.Stdio.eprintln("failed: $name") }
+    ok
+}
+
+fn everything(mut t: Table, l1: client.Line, l2: client.Line, home: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+    if !step("arrive", t.arrive(l1, l2)) || !step("share", t.share(l1, l2, "hello.py")) { return false }
+    // SYNC-1: both type at once, each at their own cursor, which is where opening the file put it.
+    let code = "room/middle/code${if t.bob.visit() is .Some(v) { v.shown ?? 0 } else { 0 }}"
+    t.ann.key(.End, ui.Mods { cmd: true }, l1)
+    t.ann.types("ann was here", l1)
+    t.bob.types("bob ", l2)
+    if !step("type", t.wait(l1, l2, { t => t.ann.shown() == "bob one\ntwo\nann was here" && t.bob.shown() == t.ann.shown() })) { return false }
+    // EDIT-6: undo takes back one's own typing only.
+    t.ann.key(.Char { ch: 'z' }, ui.Mods { cmd: true }, l1)
+    if !step("undo", t.wait(l1, l2, { t => t.bob.shown() == "bob one\ntwo\n" && t.ann.shown() == t.bob.shown() })) { return false }
+    t.ann.key(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, l1)
+    if !step("redo", t.wait(l1, l2, { t => t.bob.shown() == "bob one\ntwo\nann was here" })) { return false }
+    // CHAT-1 and USER-1.
+    if !t.bob.click("room/chat/draft", l2) { return false }
+    t.bob.types("  hi ann ", l2)
+    t.bob.key(.Enter, ui.Mods {}, l2)
+    if !step("chat", t.wait(l1, l2, { t => t.ann.talk() == "bob: hi ann" && t.bob.talk() == t.ann.talk() })) { return false }
+    // FILE-3: a copy goes to disk, and does not replace a file without asking.
+    if !t.bob.click("room/middle/file/save", l2) { return false }
+    t.bob.key(.Enter, ui.Mods {}, l2)
+    if !step("keeps", (std.sys.Fs.read_text("$home/hello.py") ?? "") == "one\ntwo\n") { return false }
+    if !step("asks", t.bob.has("room/middle/panel/problem")) { return false }
+    t.bob.key(.Enter, ui.Mods {}, l2)
+    if !step("replaces", (std.sys.Fs.read_text("$home/hello.py") ?? "") == t.bob.shown() && !t.bob.has("room/middle/panel")) { return false }
+    // FILE-1: what is not text stays out.
+    let _ = t.ann.click("room/files/head/add", l1)
+    t.ann.types("pic", l1)
+    t.ann.key(.Enter, ui.Mods {}, l1)
+    if !step("binary", t.ann.has("room/middle/panel/problem") && t.ann.file_names() == "hello.py") { return false }
+    t.ann.key(.Escape, ui.Mods {}, l1)
+    if !step("escape", !t.ann.has("room/middle/panel") && t.ann.has(code)) { return false }
+    // ROOM-5: leaving shows.
+    if !t.bob.click("top/leave", l2) { return false }
+    if !step("leave", t.wait(l1, l2, { t => t.ann.people() == 1 && !t.bob.inside() && t.bob.has("first/card/start") })) { return false }
+    // The password does not stay behind.
+    step("forgets", t.bob.w.a.form.password.expose().is_empty())
+}
+
+test "typing goes on while the server is down, and closing waits for it" {
+    let fine = false
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, tls.Disabled, socket.PeerLookup, crypto.awslc.Sys, crypto.awslc.Live, ui.WindowHost } {
+        let dir = std.r#test.TempDir.with_prefix("app")?
+        defer dir.close_quiet()
+        let home = dir.path().clone()
+        std.sys.write_text("$home/hello.py", "one\n")?
+        fine = with_lines({ l1, l2 => through_an_outage(home, l1, l2) })?
+    }
+    assert fine
+}
+
+fn through_an_outage(home: str, l1: client.Line, l2: client.Line) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, socket.PeerLookup, crypto.Crypto, ui.WindowHost } {
+    let t = Table { ann: seat(home), bob: seat(home), port: 0 }
+    let port: u16 = 0
+    let ok = while_serving("$home/nf.db", mut port) { p =>
+        t.port = p
+        t.arrive(l1, l2) && t.share(l1, l2, "hello.py")
+    }
+    if !step("before", ok) { return false }
+    if !step("notices", t.wait(l1, l2, { t => !t.ann.online() && !t.bob.online() })) { return false }
+    // SYNC: nobody is thrown out, and both keep typing.
+    t.ann.types("a", l1)
+    t.bob.types("b", l2)
+    if !step("keeps", t.ann.inside() && t.ann.shown() == "aone\n" && t.bob.shown() == "bone\n" && !t.ann.w.a.is_saved()) { return false }
+    // A message that cannot be sent stays in the box.
+    let _ = t.ann.click("room/chat/draft", l1)
+    t.ann.types("hello?", l1)
+    t.ann.key(.Enter, ui.Mods {}, l1)
+    if !step("draft", (if t.ann.visit() is .Some(v) { v.draft.clone() } else { "" }) == "hello?" && !t.ann.w.a.note.is_empty()) { return false }
+    t.ann.send(.Close, l1)
+    let now = std.sys.Clock.now()
+    if !step("waits", !t.ann.w.a.may_quit(now) && t.ann.w.a.may_quit(now + 3 * SECOND) && !t.bob.w.a.may_quit(now + 3 * SECOND)) { return false }
+    while_serving("$home/nf.db", mut port) { _ =>
+        step("after", t.wait(l1, l2, { t => t.ann.online() && t.bob.online() && t.ann.w.a.is_saved() && t.bob.w.a.is_saved() && t.ann.shown() == t.bob.shown() && t.ann.shown().len() == 6 })) &&
+            step("quits", t.ann.w.a.may_quit(std.sys.Clock.now()))
+    }
+}
+
+test "the form says what is wrong before anything is sent" {
+    provide { std.sys.Host, tls.Disabled, ui.WindowHost } {
+        let line = client.Line.new()?
+        defer line.close()
+        let s = seat("/tmp")
+        s.paint()
+        let _ = s.click("first/card/start", line)
+        assert s.w.a.form.problem.starts_with("Give the room a name")
+        s.w.a.form.room_name = "Team"
+        let _ = s.click("first/card/start", line)
+        assert s.w.a.form.problem.starts_with("Pick a display name")
+        s.w.a.form.name = "ann"
+        let _ = s.click("first/card/start", line)
+        assert s.w.a.form.problem.starts_with("The password")
+        // Passwords and text must not cross a network unprotected.
+        s.w.a.form.server = "ws://example.com"
+        let _ = s.click("first/card/start", line)
+        assert s.w.a.form.problem.starts_with("The server address")
+        let _ = s.click("first/card/mode/join", line)
+        assert s.w.a.form.problem.is_empty()
+        let _ = s.click("first/card/start", line)
+        assert s.w.a.form.problem.starts_with("That is not a room link")
+        assert s.w.a.visit.is_none()
+    }
+}
