@@ -1,0 +1,187 @@
+namespace server
+
+test "ROOM-1 ROOM-4 joining shows the room's files, messages and people" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.MemFs, Switch, sql.sqlite.Open("/data/nf.db", .{}), store.Sqlite, Flaky } {
+        let d = desk(2)?
+        let room = d.create(1)
+        assert core.is_room_id(room)
+        let empty = d.ask(1, join(room, "password", " ann "))
+        assert empty == [.Joined { name: "Team", people: 1, files: [], messages: [] }]
+        let _ = d.ask(1, .Chat { text: " hi " })
+        let _ = d.ask(1, .AddFile { name: "a.txt", text: "x\r\ny" })
+        let got = d.ask(2, join(room, "password", "bob"))
+        let message = core.Message { id: 1, sender: "ann", text: "hi", at_ms: 1000 }
+        let file = core.FileInfo { id: 1, name: "a.txt" }
+        assert got == [.Joined { name: "Team", people: 2, files: [file], messages: [message] }]
+        assert d.trusted == [1, 2]
+        assert d.take(1) == [.People { count: 2 }]
+
+        // Moving to another room leaves this one.
+        let other = d.create(2)
+        let _ = d.ask(2, join(other, "password", "bob"))
+        assert d.take(1) == [.People { count: 1 }]
+        let _ = d.ask(1, .Chat { text: "alone" })
+        assert d.take(2) == []
+    }
+}
+
+test "ROOM-2 nothing works without the password" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.MemFs, Switch, sql.sqlite.Open("/data/nf.db", .{}), store.Sqlite, Flaky } {
+        let d = desk(3)?
+        let (room, file) = d.set_up(1, "secret")
+        let nowhere = "00000000000000000000000000"
+        assert refused(d.ask(2, join(room, "wrong password", "eve")), .WrongRoomOrPassword)
+        let work = d.work
+        assert refused(d.ask(2, join(nowhere, "password", "eve")), .WrongRoomOrPassword)
+        // The missing room cost a hash too.
+        assert d.work == work + 1
+        let edit = core.Submission { client: 1, seq: 1, base: 0, edit: insert(6, 0, "x")? }
+        let tries: Vec<core.Request> = [
+            .Chat { text: "x" }, .AddFile { name: "x", text: "" }, .OpenFile { file },
+            .ResumeFile { file, client: 1, rev: 0 }, .Submit { file, edit },
+        ]
+        for r in tries {
+            let got = d.ask(2, r)
+            assert refused(got, .NotInRoom) || refused(got, .OutOfSync { file })
+        }
+        let _ = d.ask(2, .CloseFile { file })
+        assert d.take(1) == [] && d.trusted == [1]
+        // Being in another room does not help.
+        let other = d.create(3)
+        let _ = d.ask(3, join(other, "password", "eve"))
+        assert refused(d.ask(3, .OpenFile { file }), .NoSuchFile)
+        assert refused(d.ask(3, .ResumeFile { file, client: 1, rev: 0 }), .NoSuchFile)
+        assert store.Store.load_file(room, file)?.text() == "secret"
+    }
+}
+
+test "ROOM-3 repeated wrong passwords must wait, and passwords are checked one at a time" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.MemFs, Switch, sql.sqlite.Open("/data/nf.db", .{}), store.Sqlite, Flaky } {
+        let d = desk(2)?
+        let room = d.create(1)
+        for _ in 0..5 { assert refused(d.ask(2, join(room, "wrong password", "eve")), .WrongRoomOrPassword) }
+        let work = d.work
+        let got = d.ask(2, join(room, "password", "eve"))
+        assert got.len() == 1 && got[0] is .Refused { why: .TryLater { .. } }
+        assert d.work == work
+        d.now.mono_ns += 61_000_000_000
+        d.hear(2, join(room, "password", "eve"))
+        let both = d.ask(2, join(room, "password", "eve"))
+        assert both.len() == 2 && both[0] == .Refused { why: .TryLater { seconds: 1 } } && both[1] is .Joined { .. }
+        assert d.work == work + 1
+        for _ in 0..4 { let _ = d.create(1) }
+        let many = d.ask(1, .CreateRoom { protocol: core.PROTOCOL, name: "x", password: "password" })
+        assert refused(many, .TryLater { seconds: 539 })
+    }
+}
+
+test "FILE-1 FILE-2 CHAT-1 USER-1 bad input is refused and changes nothing" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.MemFs, Switch, sql.sqlite.Open("/data/nf.db", .{}), store.Sqlite, Flaky } {
+        let d = desk(2)?
+        let (room, _) = d.set_up(2, "")
+        assert refused(d.ask(1, .AddFile { name: "a.txt", text: "again" }), .FileNameTaken)
+        assert refused(d.ask(1, .AddFile { name: "../a", text: "" }), .BadFileName)
+        assert refused(d.ask(1, .AddFile { name: "b", text: "\0" }), .NotText)
+        assert refused(d.ask(1, .AddFile { name: "b", text: "a".repeat(core.MAX_FILE + 1) }), .FileTooLarge)
+        assert refused(d.ask(1, .Chat { text: " \n" }), .BadMessage)
+        d.hub.heard(1, "{", d.now)
+        d.run()
+        assert refused(d.take(1), .BadMessage)
+        assert refused(d.ask(1, join(room, "password", " ")), .BadDisplayName)
+        assert refused(d.ask(1, .JoinRoom { protocol: 99, room: room.clone(), password: "password", name: "x" }), .Protocol)
+        assert d.take(2) == []
+        assert store.Store.files(room)?.len() == 1 && store.Store.messages(room, 9)?.is_empty()
+        assert d.ask(1, .AddFile { name: "big", text: "a".repeat(core.MAX_FILE) }).len() == 1
+    }
+}
+
+test "CHAT-1 USER-1 everyone gets messages in the same order, whatever their names" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.MemFs, Switch, sql.sqlite.Open("/data/nf.db", .{}), store.Sqlite, Flaky } {
+        let d = desk(3)?
+        let room = d.create(1)
+        for conn in 1u64..=3 { let _ = d.ask(conn, join(room, "password", "sam")) }
+        for conn in 1u64..=3 { let _ = d.take(conn) }
+        for i in 0u64..6 { d.hear(i % 3 + 1, .Chat { text: "m$i" }) }
+        d.run()
+        let first = d.take(1)
+        assert first.len() == 6 && d.take(2) == first && d.take(3) == first
+        for i in 0u64..6 {
+            assert first[i] == .Chatted { message: core.Message { id: i + 1, sender: "sam", text: "m$i", at_ms: 1000 } }
+        }
+    }
+}
+
+fn opened(got: Vec<core.Notice>) -> (u64, u64, str) {
+    if got.len() == 1 && got[0] is .FileOpened { client, rev, text, .. } { return (client, rev, text.clone()) }
+    assert false
+    (0, 0, "")
+}
+
+test "EDIT-5 someone who joins late gets the current text, saved or not" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.MemFs, Switch, sql.sqlite.Open("/data/nf.db", .{}), store.Sqlite, Flaky } {
+        let d = desk(2)?
+        let (_, file) = d.set_up(2, "ab")
+        let (client, _, _) = opened(d.ask(1, .OpenFile { file }))
+        d.hear(1, .Submit { file, edit: core.Submission { client, seq: 1, base: 0, edit: insert(2, 1, "é")? } })
+        // In the same batch, before the edit is on disk.
+        d.hear(2, .OpenFile { file })
+        d.run()
+        let (other, rev, text) = opened(d.take(2))
+        assert rev == 1 && text == "aéb" && other != client && other != 0 && client != 0
+        // Everyone leaves, so the next person gets it from the disk.
+        d.hub.closed(1)
+        d.hub.closed(2)
+        assert d.hub.files.is_empty() && d.hub.rooms.is_empty() && d.hub.people.is_empty()
+    }
+}
+
+test "EDIT-4 bad edits are refused and clients cannot pass for each other" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.MemFs, Switch, sql.sqlite.Open("/data/nf.db", .{}), store.Sqlite, Flaky } {
+        let d = desk(2)?
+        let (room, file) = d.set_up(2, "é")
+        let (ann, _, _) = opened(d.ask(1, .OpenFile { file }))
+        let (bob, _, _) = opened(d.ask(2, .OpenFile { file }))
+        let lost: core.Refusal = .OutOfSync { file }
+        for (client, seq, base, edit) in [
+            (ann, 1u64, 0u64, insert(2, 0, "x")?), (bob, 2, 0, insert(2, 0, "x")?), (bob, 1, 1, insert(2, 0, "x")?),
+            (bob, 1, 0, insert(2, 1, "x")?), (bob, 1, 0, insert(3, 0, "x")?), (bob, 1, 0, insert(2, 0, "\r")?),
+            (bob, 1, 0, insert(2, 0, "\0")?), (bob, 1, 0, insert(2, 0, "a".repeat(core.MAX_FILE))?),
+        ] {
+            assert refused(d.ask(2, .Submit { file, edit: core.Submission { client, seq, base, edit: edit.clone() } }), lost)
+        }
+        assert refused(d.ask(2, .ResumeFile { file, client: 0, rev: 0 }), lost)
+        assert d.take(1) == [] && store.Store.load_file(room, file)?.rev() == 0
+        // A good one reaches the other person without the author's client ID.
+        let good = core.Submission { client: ann, seq: 1, base: 0, edit: insert(2, 0, "x")? }
+        let accepted = core.Accepted { rev: 1, client: ann, seq: 1, edit: insert(2, 0, "x")? }
+        assert d.ask(1, .Submit { file, edit: good.clone() }) == [.Edited { file, edit: accepted.clone() }]
+        assert d.take(2) == [.Edited { file, edit: accepted.seen_by(bob) }]
+        // Sent again, it changes nothing and tells nobody.
+        assert d.ask(1, .Submit { file, edit: good }) == [] && d.take(2) == []
+    }
+}
+
+test "STORE-2 nobody hears of an edit that was not saved" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.MemFs, Switch, sql.sqlite.Open("/data/nf.db", .{}), store.Sqlite, Flaky } {
+        let d = desk(3)?
+        let (room, file) = d.set_up(3, "")
+        let (ann, _, _) = opened(d.ask(1, .OpenFile { file }))
+        let _ = opened(d.ask(2, .OpenFile { file }))
+        Fault.set(1)
+        let edit = core.Submission { client: ann, seq: 1, base: 0, edit: insert(0, 0, "x")? }
+        d.hear(1, .Submit { file, edit: edit.clone() })
+        d.hear(3, .Chat { text: "unrelated" })
+        d.run()
+        Fault.set(0)
+        for (_, n) in d.inbox { assert !(n is .Edited { .. }) }
+        assert d.dropped.len() == 2 && d.dropped.contains(1) && d.dropped.contains(2)
+        let third = d.take(3)
+        assert third.len() >= 1 && third[0] is .Chatted { .. }
+        // Coming back, the edit is sent again and accepted.
+        d.hub.opened(4, "10.0.0.1")
+        let _ = d.ask(4, join(room, "password", "ann"))
+        assert d.ask(4, .ResumeFile { file, client: ann, rev: 0 }) == [.FileResumed { file }]
+        assert d.ask(4, .Submit { file, edit }).len() == 1
+        assert store.Store.load_file(room, file)?.text() == "x"
+    }
+}

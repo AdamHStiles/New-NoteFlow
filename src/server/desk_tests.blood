@@ -1,0 +1,117 @@
+/// Drives a `Hub` without sockets, with the real store on an in-memory disk.
+namespace server
+
+struct Desk {
+    hub: Hub,
+    /// Everything sent and not yet taken, in order.
+    inbox: Vec<(u64, core.Notice)>,
+    trusted: Vec<u64>,
+    dropped: Vec<u64>,
+    /// How many passwords were checked or hashed.
+    work: u64,
+    now: Now,
+}
+
+/// Saving edits can be made to fail, either before or after they reach the disk.
+service Fault {
+    fn set(mode: u64);
+    fn mode() -> u64;
+}
+
+layer Switch: Fault {
+    let at: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn set(mode: u64) { at.store(mode, .SeqCst) }
+    fn mode() -> u64 { at.load(.SeqCst) }
+}
+
+layer Flaky: store.Store needs { store.Store, Fault } {
+    fn save_edits(edits: Vec<store.FileEdit>) -> () fails { store.Error } {
+        if Fault.mode() != 1 { store.Store.save_edits(edits)? }
+        if Fault.mode() != 0 { fail .Database { detail: "on purpose" } }
+    }
+    ..
+}
+
+fn desk(people: u64) -> Desk needs { std.sys.Random } fails { std.os.Errno } {
+    let d = Desk { hub: Hub.new()?, inbox: [], trusted: [], dropped: [], work: 0, now: Now { mono_ns: 0, wall_ms: 1000 } }
+    for conn in 1..=people { d.hub.opened(conn, "10.0.0.$conn") }
+    d
+}
+
+/// Real hashing is tested in `access` and in the test over real sockets.
+fn fake_work(job: Job) -> Answer {
+    let hash = "hash of ${job.password.expose()}"
+    match job.kind {
+        .Hash => .Hashed { hash },
+        .Check { stored } => .Checked { right: stored == .Some(hash) },
+    }
+}
+
+fn Desk.run(mut d: Desk) needs { store.Store, std.sys.Random } {
+    loop {
+        let outs = d.hub.flush()
+        if outs.is_empty() { return }
+        for o in outs {
+            match o {
+                .Send { conn, text } => {
+                    let notice: Option<core.Notice> = try std.json.decode<core.Notice>(text)
+                    if notice is .Some(n) { d.inbox.push((conn, n.clone())) } else { assert false }
+                },
+                .Trust { conn } => d.trusted.push(conn),
+                .Disconnect { conn } => {
+                    d.dropped.push(conn)
+                    d.hub.closed(conn)
+                },
+                .Work { job } => {
+                    d.work += 1
+                    d.hub.answer(job.conn, fake_work(job))
+                },
+            }
+        }
+    }
+}
+
+fn Desk.hear(mut d: Desk, conn: u64, r: core.Request) needs { store.Store, std.sys.Random } {
+    d.hub.heard(conn, std.json.encode(r), d.now)
+}
+
+fn Desk.take(mut d: Desk, conn: u64) -> Vec<core.Notice> {
+    let mine: Vec<core.Notice> = []
+    let rest: Vec<(u64, core.Notice)> = []
+    for (to, n) in d.inbox { if to == conn { mine.push(n.clone()) } else { rest.push((to, n.clone())) } }
+    d.inbox = rest
+    mine
+}
+
+/// Sends one request and returns everything this person is sent.
+fn Desk.ask(mut d: Desk, conn: u64, r: core.Request) -> Vec<core.Notice> needs { store.Store, std.sys.Random } {
+    d.hear(conn, r)
+    d.run()
+    d.take(conn)
+}
+
+fn Desk.create(mut d: Desk, conn: u64) -> str needs { store.Store, std.sys.Random } {
+    let got = d.ask(conn, .CreateRoom { protocol: core.PROTOCOL, name: " Team ", password: "password" })
+    if got.len() == 1 && got[0] is .RoomCreated { room } { room.clone() } else { assert false; "" }
+}
+
+fn join(room: str, password: str, name: str) -> core.Request {
+    .JoinRoom { protocol: core.PROTOCOL, room: room.clone(), password: password.clone(), name: name.clone() }
+}
+
+fn refused(got: Vec<core.Notice>, why: core.Refusal) -> bool { got == [.Refused { why }] }
+
+/// A room with everyone in it and one file.
+fn Desk.set_up(mut d: Desk, people: u64, text: str) -> (str, u64) needs { store.Store, std.sys.Random } {
+    let room = d.create(1)
+    for conn in 1..=people { let _ = d.ask(conn, join(room, "password", "p$conn")) }
+    d.inbox = []
+    let got = d.ask(1, .AddFile { name: "a.txt", text: text.clone() })
+    let file: u64 = if got.len() == 1 && got[0] is .FileAdded { file: f } { f.id } else { assert false; 0 }
+    d.inbox = []
+    (room, file)
+}
+
+fn insert(text_len: u64, at: u64, text: str) -> core.Edit fails { core.InvalidEdit } {
+    core.Edit.new(text_len, [core.Splice { at, delete: 0, insert: text.clone() }])?
+}
