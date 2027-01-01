@@ -32,13 +32,13 @@ pub fn clean_password(password: str) -> str fails { BadInput } {
 }
 
 /// Refuses characters that cannot be seen, reorder the text around them, or pass for a plain space.
-/// This includes the joiner inside some emoji. Letters that merely look alike are not caught.
+/// Refuses emoji too. Letters that merely look alike are not caught.
 pub fn clean_display_name(name: str) -> str fails { BadInput } {
     let trimmed = trim(name)
     if !has_visible(trimmed) { fail .Blank }
     for c in trimmed.chars() {
         let u: u32 = c
-        if is_control(u) || is_invisible(u) || (std.text.is_whitespace(c) && u != ' ') { fail .Forbidden }
+        if is_control(u) || is_invisible(u) || is_emoji(u) || (std.text.is_whitespace(c) && u != ' ') { fail .Forbidden }
     }
     if !fits(trimmed, 32) { fail .TooLong }
     trimmed
@@ -152,4 +152,19 @@ priv fn is_device(name: str) -> bool {
         "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³" => true,
         _ => false,
     }
+}
+
+/// Unicode's pictographs, flags and skin tones, with the symbols that sit among them, and the
+/// plainer signs that many systems draw as emoji. 0x20E3 draws a box around the digit before it.
+priv const EMOJI: [(u32, u32); 31] = [
+    (0xA9, 0xA9), (0xAE, 0xAE), (0x203C, 0x203C), (0x2049, 0x2049), (0x20E3, 0x20E3), (0x2122, 0x2122), (0x2139, 0x2139),
+    (0x2194, 0x2199), (0x21A9, 0x21AA), (0x231A, 0x231B), (0x2328, 0x2328), (0x2388, 0x2388), (0x23CF, 0x23CF),
+    (0x23E9, 0x23FA), (0x24C2, 0x24C2), (0x25AA, 0x25AB), (0x25B6, 0x25B6), (0x25C0, 0x25C0), (0x25FB, 0x25FE),
+    (0x2600, 0x27BF), (0x2934, 0x2935), (0x2B05, 0x2B07), (0x2B1B, 0x2B1C), (0x2B50, 0x2B50), (0x2B55, 0x2B55),
+    (0x3030, 0x3030), (0x303D, 0x303D), (0x3297, 0x3297), (0x3299, 0x3299), (0x1F000, 0x1FAFF), (0x1FC00, 0x1FFFD),
+]
+
+priv fn is_emoji(u: u32) -> bool {
+    for (from, to) in EMOJI { if u >= from && u <= to { return true } }
+    false
 }

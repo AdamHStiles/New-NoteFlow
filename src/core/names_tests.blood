@@ -38,7 +38,7 @@ test "ROOM-1 passwords are 8 to 256 bytes, kept as typed" {
 
 test "USER-1 display names are non-blank and cannot disguise themselves" {
     assert clean_display_name("  Ada Lovelace ")? == "Ada Lovelace"
-    assert clean_display_name("Zoë 李 🦀")? == "Zoë 李 🦀"
+    assert clean_display_name("Zoë 李 محمد #1 (QA)")? == "Zoë 李 محمد #1 (QA)"
     // 32 characters as a person counts them, though more code points.
     assert clean_display_name(times("e\u{301}", 32))?.len() == 96
     assert refused(try clean_display_name(times("a", 33)), .TooLong)
@@ -48,6 +48,13 @@ test "USER-1 display names are non-blank and cannot disguise themselves" {
         "\u{200e}", "\u{200f}", "\u{2028}", "\u{202a}", "\u{202e}", "\u{2060}", "\u{2066}", "\u{2069}", "\u{2800}", "\u{3164}", "\u{fe0f}",
         "\u{feff}", "\u{ffa0}", "\u{e0041}", "\u{a0}", "\u{2003}", "\u{202f}", "\u{3000}"] {
         assert refused(try clean_display_name("Ad${bad}am"), .Forbidden)
+    }
+}
+
+test "USER-1 display names have no emoji" {
+    for bad in ["🙂", "🦀", "❤", "❤\u{fe0f}", "👨\u{200d}👩\u{200d}👧", "👍🏽", "🇨🇦", "1\u{20e3}", "☺", "✨", "⭐", "™", "⌚", "▶", "㊗", "🫠"] {
+        assert refused(try clean_display_name(bad), .Forbidden)
+        assert refused(try clean_display_name("Ada $bad"), .Forbidden)
     }
 }
 
