@@ -1,1 +1,41 @@
+/// A WebSocket server: one event loop over plain sockets (`Server`), with a state machine that
+/// does no I/O for each connection (`Conn`).
 namespace socket
+
+/// Bytes are counted as the application sees them. Times are in nanoseconds.
+pub struct Config {
+    pub max_connections: u64 = 1024,
+    /// Counted by the address the socket comes from, so behind a proxy raise it to
+    /// `max_connections`.
+    pub max_per_ip: u64 = 64,
+    /// How long a client has to send its whole upgrade request.
+    pub handshake_timeout_ns: u64 = 10_000_000_000,
+    pub max_head_bytes: u64 = 8192,
+    /// The largest message from a connection nobody has vouched for.
+    pub max_message_bytes: u64 = 65536,
+    /// The most `Server.set_max_message` can raise it to.
+    pub max_trusted_message_bytes: u64 = 33_554_432,
+    /// A connection this long without sending anything is pinged.
+    pub ping_interval_ns: u64 = 10_000_000_000,
+    /// A connection this long without sending anything, or taking queued data, is dropped.
+    pub silence_timeout_ns: u64 = 30_000_000_000,
+    /// A connection owed more than this is dropped.
+    pub max_queued_bytes: u64 = 67_108_864,
+    /// A connection whose queue has not moved for this long is dropped.
+    pub stall_timeout_ns: u64 = 30_000_000_000,
+    /// How long a client has to hang up after it has been sent everything and a close.
+    pub close_timeout_ns: u64 = 5_000_000_000,
+    /// Web pages allowed to connect, as their `Origin` header reads (`https://example.com`).
+    /// A request with no `Origin` does not come from a web page and is always allowed.
+    pub allowed_origins: Vec<str> = [],
+}
+
+@derive(Eq, Show)
+pub enum Event {
+    /// `peer` is an IP address, or empty on a simulated network, which has none to give.
+    /// `path` is the request target as sent, query included.
+    Opened { conn: u64, peer: str, path: str },
+    Text { conn: u64, text: str },
+    /// Follows each `Opened` exactly once, and is the last event for its `conn`.
+    Closed { conn: u64 },
+}

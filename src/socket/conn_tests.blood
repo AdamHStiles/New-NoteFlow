@@ -1,0 +1,475 @@
+/// The connection state machine on its own: no sockets and no clock.
+namespace socket
+
+fn request(extra: str) -> str {
+    "GET /room/abc HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n${extra}\r\n"
+}
+
+fn bytes(text: str) -> Vec<u8> { std.bytes.of_str(text) }
+
+/// One masked frame, as a client sends it.
+fn frame(fin: bool, opcode: u8, payload: [u8]) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(http.ws_encode_frame(fin, opcode, payload, .Some([11u8, 22, 33, 44])))
+}
+
+fn say(text: str) -> Vec<u8> {
+    let body: Vec<u8> = bytes(text)
+    frame(true, http.WS_OPCODE_TEXT, body.view_of())
+}
+
+fn take(mut c: Conn) -> Vec<u8> {
+    let out: Vec<u8> = c.tx().view_range(c.tx_at(), c.tx().len()).to_vec()
+    c.wrote(out.len(), 0)
+    out
+}
+
+/// The frames the server has queued, as (opcode, payload).
+fn sent(mut c: Conn) -> Vec<(u8, Vec<u8>)> {
+    let out: Vec<u8> = take(mut c)
+    let all: Vec<(u8, Vec<u8>)> = []
+    let at: u64 = 0
+    while at < out.len() {
+        let .Frame { frame, consumed } = http.ws_decode_frame(out.view_of()[at..out.len()], 100_000_000) else {
+            assert false
+            return all
+        }
+        assert !frame.masked && frame.fin
+        all.push((frame.opcode, frame.payload.clone()))
+        at += consumed
+    }
+    all
+}
+
+/// The status of the close frame queued last, or 0 if the last frame is not a close.
+fn close_code(mut c: Conn) -> u16 {
+    let all: Vec<(u8, Vec<u8>)> = sent(mut c)
+    if all.len() == 0 { return 0 }
+    let (opcode, body) = all[all.len() - 1].clone()
+    if opcode != http.WS_OPCODE_CLOSE || body.len() < 2 { return 0 }
+    (body[0].to_u16() << 8) | body[1].to_u16()
+}
+
+fn feed(mut c: Conn, data: Vec<u8>, cfg: Config) -> Vec<Event> {
+    let events: Vec<Event> = []
+    c.feed(data.view_of(), 0, cfg, mut events)
+    events
+}
+
+/// A connection past its handshake, with nothing left to write.
+fn open(cfg: Config) -> Conn {
+    let c: Conn = Conn.new(7, "1.2.3.4", 0, cfg)
+    let events: Vec<Event> = feed(mut c, bytes(request("")), cfg)
+    assert events == [.Opened { conn: 7, peer: "1.2.3.4", path: "/room/abc" }]
+    let _ = take(mut c)
+    c
+}
+
+/// The response to a request the server should turn down.
+fn refusal(head: str, cfg: Config) -> str {
+    let c: Conn = Conn.new(1, "", 0, cfg)
+    let events: Vec<Event> = feed(mut c, bytes(head), cfg)
+    assert events == [] && c.phase() == .Closing
+    std.text.from_utf8_lossy(take(mut c).view_of())
+}
+
+test "handshake: accepted with the RFC's sample key" {
+    let c: Conn = Conn.new(7, "1.2.3.4", 0, Config {})
+    let events: Vec<Event> = feed(mut c, bytes(request("")), Config {})
+    assert events.len() == 1 && c.phase() == .Open
+    let reply: str = std.text.from_utf8_lossy(take(mut c).view_of())
+    assert reply.starts_with("HTTP/1.1 101 ") && reply.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n")
+}
+
+test "handshake: what is not an upgrade gets a plain response" {
+    let cfg: Config = Config {}
+    assert refusal("GET / HTTP/1.1\r\nHost: x\r\n\r\n", cfg).starts_with("HTTP/1.1 400 ")
+    assert refusal("POST / HTTP/1.1\r\nHost: x\r\n\r\n", cfg).starts_with("HTTP/1.1 400 ")
+    assert refusal(request("").replace("GET ", "PUT "), cfg).starts_with("HTTP/1.1 400 ")
+    assert refusal(request("").replace("HTTP/1.1", "HTTP/1.0"), cfg).starts_with("HTTP/1.1 400 ")
+    assert refusal(request("").replace("Host: x\r\n", ""), cfg).starts_with("HTTP/1.1 400 ")
+    assert refusal(request("").replace("Upgrade: websocket\r\n", ""), cfg).starts_with("HTTP/1.1 400 ")
+    assert refusal(request("").replace("keep-alive, Upgrade", "keep-alive"), cfg).starts_with("HTTP/1.1 400 ")
+    assert refusal(request("").replace("dGhlIHNhbXBsZSBub25jZQ==", "short"), cfg).starts_with("HTTP/1.1 400 ")
+    assert refusal(request("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"), cfg).starts_with("HTTP/1.1 400 ")
+    assert refusal(request(" folded: yes\r\n"), cfg).starts_with("HTTP/1.1 400 ")
+    assert refusal(request("").replace("/room/abc", "http://x/"), cfg).starts_with("HTTP/1.1 400 ")
+}
+
+test "handshake: any version but 13 gets 426" {
+    let old: str = refusal(request("").replace("Version: 13", "Version: 8"), Config {})
+    assert old.starts_with("HTTP/1.1 426 ") && old.contains("Sec-WebSocket-Version: 13\r\n")
+    assert refusal(request("").replace("Sec-WebSocket-Version: 13\r\n", ""), Config {}).starts_with("HTTP/1.1 426 ")
+}
+
+test "handshake: a web page is refused unless its origin is allowed" {
+    let origin: str = "Origin: https://notes.example\r\n"
+    assert refusal(request(origin), Config {}).starts_with("HTTP/1.1 403 ")
+    let cfg: Config = Config { allowed_origins: ["https://notes.example"] }
+    let c: Conn = Conn.new(1, "", 0, cfg)
+    assert feed(mut c, bytes(request(origin)), cfg).len() == 1
+    assert refusal(request("Origin: https://evil.example\r\n"), cfg).starts_with("HTTP/1.1 403 ")
+    assert refusal(request("Origin: null\r\n"), cfg).starts_with("HTTP/1.1 403 ")
+    // A second Origin header must not launder the first.
+    assert refusal(request("Origin: https://evil.example\r\n$origin"), cfg).starts_with("HTTP/1.1 403 ")
+}
+
+test "handshake: a head over the limit is refused, ended or not" {
+    let cfg: Config = Config { max_head_bytes: 300 }
+    assert refusal(request("X: ${"a".repeat(300)}\r\n"), cfg).starts_with("HTTP/1.1 431 ")
+    assert refusal("GET / HTTP/1.1\r\nX: ${"a".repeat(300)}", cfg).starts_with("HTTP/1.1 431 ")
+}
+
+test "protocol: refused frames close with the right status" {
+    let cfg: Config = Config { max_message_bytes: 100 }
+    let hi: Vec<u8> = bytes("hi")
+    let unmasked: Vec<u8> = std.bytes.Bytes.into_vec(http.ws_encode_frame(true, http.WS_OPCODE_TEXT, hi.view_of(), .None))
+    let reserved_bit: Vec<u8> = say("hi")
+    reserved_bit[0] = reserved_bit[0] | 0x40
+    let utf8: Vec<u8> = [0xffu8, 0xfe]
+    let long: Vec<u8> = Vec.filled(126, 'a')
+    let cases: Vec<(Vec<u8>, u16)> = [
+        (unmasked, 1002),
+        (reserved_bit, 1002),
+        (frame(true, 0x3, hi.view_of()), 1002),
+        (frame(true, 0xb, hi.view_of()), 1002),
+        (frame(true, http.WS_OPCODE_BINARY, hi.view_of()), 1003),
+        (frame(true, http.WS_OPCODE_CONTINUATION, hi.view_of()), 1002),
+        (frame(false, http.WS_OPCODE_PING, hi.view_of()), 1002),
+        (frame(true, http.WS_OPCODE_PING, long.view_of()), 1002),
+        (frame(true, http.WS_OPCODE_TEXT, utf8.view_of()), 1007),
+        (say("a".repeat(101)), 1009),
+    ]
+    for (data, code) in cases {
+        let c: Conn = open(cfg)
+        assert feed(mut c, data.clone(), cfg) == [.Closed { conn: 7 }]
+        assert close_code(mut c) == code
+    }
+}
+
+test "protocol: a second text frame may not interrupt a message" {
+    let c: Conn = open(Config {})
+    let a: Vec<u8> = bytes("a")
+    assert feed(mut c, frame(false, http.WS_OPCODE_TEXT, a.view_of()), Config {}) == []
+    assert feed(mut c, say("b"), Config {}) == [.Closed { conn: 7 }]
+    assert close_code(mut c) == 1002
+}
+
+test "protocol: a message too big is refused from its header, before the payload" {
+    let cfg: Config = Config { max_message_bytes: 100 }
+    let c: Conn = open(cfg)
+    // FIN text, masked, 64-bit length of 1 GiB and nothing else.
+    let head: Vec<u8> = [0x81u8, 0xff, 0, 0, 0, 0, 0x40, 0, 0, 0]
+    assert feed(mut c, head, cfg) == [.Closed { conn: 7 }]
+    assert close_code(mut c) == 1009
+}
+
+test "protocol: the size limit covers all the fragments together" {
+    let cfg: Config = Config { max_message_bytes: 100 }
+    let part: Vec<u8> = Vec.filled(60, 'a')
+    let c: Conn = open(cfg)
+    assert feed(mut c, frame(false, http.WS_OPCODE_TEXT, part.view_of()), cfg) == []
+    assert feed(mut c, frame(true, http.WS_OPCODE_CONTINUATION, part.view_of()), cfg) == [.Closed { conn: 7 }]
+    assert close_code(mut c) == 1009
+}
+
+test "protocol: a character split between fragments is whole, a broken one is 1007" {
+    let text: Vec<u8> = bytes("né")
+    let c: Conn = open(Config {})
+    assert feed(mut c, frame(false, http.WS_OPCODE_TEXT, text.view_of()[0..2]), Config {}) == []
+    assert feed(mut c, frame(true, http.WS_OPCODE_CONTINUATION, text.view_of()[2..3]), Config {}) == [.Text { conn: 7, text: "né" }]
+    assert feed(mut c, frame(false, http.WS_OPCODE_TEXT, text.view_of()[0..2]), Config {}) == []
+    assert feed(mut c, frame(true, http.WS_OPCODE_CONTINUATION, []), Config {}) == [.Closed { conn: 7 }]
+    assert close_code(mut c) == 1007
+}
+
+test "protocol: pings are answered, one pong queued at a time" {
+    let cfg: Config = Config {}
+    let c: Conn = open(cfg)
+    let body: Vec<u8> = bytes("ab")
+    let pings: Vec<u8> = frame(true, http.WS_OPCODE_PING, body.view_of())
+    for i in 0..10 { assert feed(mut c, pings, cfg) == [] }
+    assert sent(mut c) == [(http.WS_OPCODE_PONG, bytes("ab"))]
+    assert feed(mut c, pings, cfg) == []
+    assert sent(mut c).len() == 1
+    assert feed(mut c, frame(true, http.WS_OPCODE_PONG, body.view_of()), cfg) == []
+    assert c.unsent() == 0
+}
+
+test "close: the client's status is echoed and one Closed follows" {
+    let cfg: Config = Config {}
+    let c: Conn = open(cfg)
+    let data: Vec<u8> = say("last")
+    let code: Vec<u8> = [0x03u8, 0xe8]
+    for b in frame(true, http.WS_OPCODE_CLOSE, code.view_of()) { data.push(b) }
+    for b in say("too late") { data.push(b) }
+    assert feed(mut c, data, cfg) == [.Text { conn: 7, text: "last" }, .Closed { conn: 7 }]
+    assert close_code(mut c) == 1000
+    assert feed(mut c, say("more"), cfg) == [] && c.unsent() == 0
+    let events: Vec<Event> = []
+    c.die()
+    c.report(mut events)
+    assert events == []
+}
+
+test "close: disconnect goes behind what is queued and ignores what follows" {
+    let cfg: Config = Config {}
+    let c: Conn = open(cfg)
+    c.send("one", cfg)
+    c.disconnect(4000, "é".repeat(100))
+    c.send("never", cfg)
+    let events: Vec<Event> = []
+    c.report(mut events)
+    c.report(mut events)
+    assert events == [.Closed { conn: 7 }]
+    assert feed(mut c, say("ignored"), cfg) == []
+    let all: Vec<(u8, Vec<u8>)> = sent(mut c)
+    assert all.len() == 2 && all[0] == (http.WS_OPCODE_TEXT, bytes("one"))
+    // The reason is cut on a character boundary to fit a control frame.
+    assert all[1].0 == http.WS_OPCODE_CLOSE && all[1].1.len() == 2 + 122
+    assert c.wants_shutdown()
+    c.shut(1000, cfg)
+    assert !c.wants_shutdown() && !c.tick(1000 + cfg.close_timeout_ns - 1, cfg)
+    assert c.tick(1000 + cfg.close_timeout_ns, cfg) && c.phase() == .Dead
+}
+
+test "limits: a queue over the limit drops the connection" {
+    let cfg: Config = Config { max_queued_bytes: 100 }
+    let c: Conn = open(cfg)
+    c.send("a".repeat(60), cfg)
+    assert c.phase() == .Open
+    c.send("b".repeat(60), cfg)
+    assert c.phase() == .Dead && c.unsent() == 0
+    let events: Vec<Event> = []
+    c.report(mut events)
+    assert events == [.Closed { conn: 7 }]
+}
+
+test "limits: set_max_message raises the limit, up to the trusted one" {
+    let cfg: Config = Config { max_message_bytes: 10, max_trusted_message_bytes: 1000 }
+    let c: Conn = open(cfg)
+    c.set_max_message(5000, cfg)
+    assert feed(mut c, say("a".repeat(1000)), cfg).len() == 1
+    assert feed(mut c, say("a".repeat(1001)), cfg) == [.Closed { conn: 7 }]
+}
+
+test "limits: a large message and reply leave no large buffer behind" {
+    let cfg: Config = Config {}
+    let c: Conn = open(cfg)
+    c.set_max_message(1_000_000, cfg)
+    let big: Vec<u8> = say("a".repeat(1_000_000))
+    let events: Vec<Event> = []
+    for at in 0..big.len() / 16384 + 1 {
+        let from: u64 = at * 16384
+        c.feed(big.view_of()[from..std.num.min(from + 16384, big.len())], 0, cfg, mut events)
+    }
+    assert events.len() == 1
+    c.send("a".repeat(1_000_000), cfg)
+    let _ = take(mut c)
+    assert c.buffered() <= 16_384
+    // An ordinary idle connection holds next to nothing.
+    let idle: Conn = open(cfg)
+    assert feed(mut idle, say("hi"), cfg).len() == 1
+    assert idle.buffered() <= 1024
+}
+
+test "SYNC-3 timers: a slow handshake is cut off, however it trickles" {
+    let cfg: Config = Config { handshake_timeout_ns: 100 }
+    let c: Conn = Conn.new(1, "", 1000, cfg)
+    let events: Vec<Event> = []
+    let head: Vec<u8> = bytes(request(""))
+    for i in 0..50 {
+        c.feed(head.view_of()[i..i + 1], 1000 + i, cfg, mut events)
+        assert !c.tick(1000 + i, cfg)
+    }
+    assert c.tick(1100, cfg) && c.phase() == .Dead
+    c.report(mut events)
+    assert events == []
+}
+
+test "SYNC-3 timers: a quiet client is pinged, then dropped" {
+    let cfg: Config = Config { ping_interval_ns: 100, silence_timeout_ns: 300 }
+    let c: Conn = open(cfg)
+    assert !c.tick(99, cfg)
+    assert c.tick(100, cfg)
+    assert sent(mut c) == [(http.WS_OPCODE_PING, [])]
+    assert !c.tick(200, cfg) && c.unsent() == 0
+    // Anything from the client starts the wait again.
+    let events: Vec<Event> = []
+    let pong: Vec<u8> = frame(true, http.WS_OPCODE_PONG, [])
+    c.feed(pong.view_of(), 250, cfg, mut events)
+    assert !c.tick(349, cfg)
+    assert c.tick(350, cfg)
+    assert !c.tick(549, cfg) && c.phase() == .Open
+    assert c.tick(550, cfg) && c.phase() == .Dead
+    c.report(mut events)
+    assert events == [.Closed { conn: 7 }]
+}
+
+test "SYNC-3 timers: a queue that stops moving drops the connection" {
+    let cfg: Config = Config { stall_timeout_ns: 100, silence_timeout_ns: 1000, ping_interval_ns: 1000 }
+    let c: Conn = open(cfg)
+    c.send("a".repeat(1000), cfg)
+    c.wrote(0, 10)
+    c.wrote(0, 60)
+    assert !c.tick(109, cfg)
+    assert c.tick(110, cfg) && c.phase() == .Dead
+}
+
+test "timers: a slow reader that keeps taking bytes is neither stalled nor silent" {
+    let cfg: Config = Config { stall_timeout_ns: 100, silence_timeout_ns: 100, ping_interval_ns: 1000 }
+    let c: Conn = open(cfg)
+    c.send("a".repeat(1000), cfg)
+    for i in 1..20 {
+        c.wrote(50, i * 90)
+        assert !c.tick(i * 90 + 1, cfg)
+    }
+    c.wrote(c.unsent(), 1800)
+    assert !c.tick(1899, cfg)
+    assert c.tick(1900, cfg) && c.phase() == .Dead
+}
+
+/// A message of up to `most` bytes, with characters of one to four bytes.
+fn random_text(mut r: std.rand.Rng, most: u64) -> str {
+    let pieces: Vec<str> = ["a", "b", " ", "é", "€", "𝄞", "\n"]
+    let size: u64 = r.below(most + 1)
+    let text: str = ""
+    while text.len() < size {
+        let next: str = pieces[r.below(pieces.len())].clone()
+        if text.len() + next.len() > most { break }
+        text.push(next)
+    }
+    text
+}
+
+/// `text` as one message in random fragments, with pings between them.
+fn random_frames(mut r: std.rand.Rng, text: str, mut out: Vec<u8>) {
+    let body: Vec<u8> = bytes(text)
+    let at: u64 = 0
+    let opcode: u8 = http.WS_OPCODE_TEXT
+    loop {
+        if r.below(4) == 0 {
+            for b in frame(true, http.WS_OPCODE_PING, []) { out.push(b) }
+        }
+        let left: u64 = body.len() - at
+        let size: u64 = if r.below(3) == 0 { left } else { r.below(left + 1) }
+        let fin: bool = size == left && r.below(4) > 0
+        for b in frame(fin, opcode, body.view_of()[at..at + size]) { out.push(b) }
+        at += size
+        opcode = http.WS_OPCODE_CONTINUATION
+        if fin { break }
+    }
+}
+
+/// Feeds `data` in pieces of up to `most` bytes.
+fn trickle(mut c: Conn, data: Vec<u8>, mut r: std.rand.Rng, most: u64, cfg: Config, mut events: Vec<Event>) {
+    let at: u64 = 0
+    while at < data.len() {
+        let size: u64 = std.num.min(1 + r.below(most), data.len() - at)
+        c.feed(data.view_of()[at..at + size], 0, cfg, mut events)
+        at += size
+    }
+}
+
+test "protocol: random messages arrive whole however they are fragmented and split" (seed: u64) {
+    let r: std.rand.Rng = std.rand.seeded(seed)
+    let cfg: Config = Config { max_message_bytes: 300 }
+    for trial in 0..40 {
+        let data: Vec<u8> = bytes(request(""))
+        let texts: Vec<str> = []
+        for m in 0..1 + r.below(8) {
+            let text: str = random_text(mut r, 300)
+            random_frames(mut r, text, mut data)
+            texts.push(text.clone())
+        }
+        let c: Conn = Conn.new(7, "p", 0, cfg)
+        let events: Vec<Event> = []
+        // Every fifth trial is one byte at a time.
+        let most: u64 = if trial % 5 == 0 { 1 } else { 1 + r.below(200) }
+        trickle(mut c, data, mut r, most, cfg, mut events)
+        assert events.len() == texts.len() + 1 && c.phase() == .Open
+        for i in 0..texts.len() { assert events[i + 1] == .Text { conn: 7, text: texts[i].clone() } }
+    }
+}
+
+/// Bytes that are mostly nearly right: random noise, or real frames with a few bytes changed.
+fn hostile(mut r: std.rand.Rng) -> Vec<u8> {
+    let data: Vec<u8> = []
+    if r.below(4) == 0 {
+        for i in 0..r.below(200) { data.push((r.next() & 255).to_u8()) }
+        return data
+    }
+    for m in 0..1 + r.below(4) {
+        let text: str = random_text(mut r, 150)
+        random_frames(mut r, text, mut data)
+    }
+    if r.below(2) == 0 {
+        for i in 0..1 + r.below(3) {
+            let at: u64 = r.below(data.len())
+            data[at] = (r.next() & 255).to_u8()
+        }
+    }
+    data
+}
+
+test "protocol: fuzz, no input traps, grows past the limits or breaks the event rules" (seed: u64) {
+    let r: std.rand.Rng = std.rand.seeded(seed)
+    let cfg: Config = Config { max_message_bytes: 200, max_head_bytes: 300, max_queued_bytes: 2000 }
+    for trial in 0..400 {
+        let c: Conn = Conn.new(7, "p", 0, cfg)
+        let events: Vec<Event> = []
+        // Most start with a good request, the rest fuzz the handshake itself.
+        let head: Vec<u8> = bytes(request(""))
+        if r.below(8) == 0 {
+            for i in 0..1 + r.below(4) { head[r.below(head.len())] = (r.next() & 255).to_u8() }
+        }
+        if r.below(10) > 0 { trickle(mut c, head, mut r, 64, cfg, mut events) }
+        let now: u64 = 0
+        for step in 0..30 {
+            now += r.below(2_000_000_000)
+            let action: u64 = r.below(10)
+            if action == 0 {
+                c.send(random_text(mut r, 100), cfg)
+            } else if action == 1 {
+                c.wrote(r.below(c.unsent() + 1), now)
+            } else if action == 2 {
+                let _ = c.tick(now, cfg)
+            } else if action == 3 && r.below(5) == 0 {
+                c.disconnect(1000, "bye")
+            } else {
+                trickle(mut c, hostile(mut r), mut r, 100, cfg, mut events)
+            }
+            c.report(mut events)
+            // A message and a frame under way, each within the limit, and the queue.
+            assert c.buffered() <= 8 * 1024 && c.unsent() <= 4 * 1024
+        }
+        let opened: u64 = 0
+        let closed: u64 = 0
+        for e in events {
+            assert closed == 0
+            if e is .Opened { .. } { opened += 1 }
+            if e is .Closed { .. } { closed += 1 }
+            if e is .Text { text, .. } { assert opened == 1 && text.len() <= 200 }
+        }
+        assert opened <= 1 && closed == (if opened == 1 && c.phase() != .Open { 1 } else { 0 })
+    }
+}
+
+test "protocol: a 20 MB message in 16 KB reads is not copied or rescanned each time" {
+    provide { std.sys.Clock.Live } {
+        let cfg: Config = Config {}
+        let c: Conn = open(cfg)
+        c.set_max_message(20_000_000, cfg)
+        let data: Vec<u8> = say("a".repeat(20_000_000))
+        let events: Vec<Event> = []
+        let started: u64 = std.sys.Clock.now()
+        let at: u64 = 0
+        while at < data.len() {
+            let size: u64 = std.num.min(16384, data.len() - at)
+            c.feed(data.view_of()[at..at + size], 0, cfg, mut events)
+            at += size
+        }
+        // Milliseconds. Copying what has arrived on every read would move 12 GB.
+        let took: u64 = dbg((std.sys.Clock.now() - started) / 1_000_000)
+        assert events.len() == 1 && took < 500
+    }
+}
