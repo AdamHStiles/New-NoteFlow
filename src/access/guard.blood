@@ -1,0 +1,145 @@
+/// Slows down password guessing. No I/O: the caller passes the time, in nanoseconds from any
+/// clock that never goes back.
+///
+/// `ratelimit` is not used. Its keyed limiter hashes keys without a secret, so an attacker who
+/// chooses them can make every lookup slow, and it cannot give a token back once a password turns
+/// out to be right.
+namespace access
+
+/// `burst` tries at once, then one more every `seconds`.
+@derive(Copy, Eq, Show)
+pub struct Limit {
+    pub burst: u64
+    pub seconds: u64
+}
+
+/// One limit, applied to each key separately.
+pub struct Throttle {
+    priv limit: Limit
+    priv max_keys: u64
+    priv secret: std.crypto.SipKey
+    /// When each key has all its tries again, by a keyed hash of the key. A key that is not here
+    /// has them all. A hash has a fixed size, however long the key.
+    priv full_at: Map<u64, u64>
+    /// No key has all its tries back before this, so a full table need not be searched until then.
+    priv next_free: u64
+}
+
+priv const SECOND: u64 = 1_000_000_000
+
+pub fn Throttle.new(limit: Limit, max_keys: u64) -> Throttle needs { std.sys.Random } fails { std.os.Errno }
+    requires limit.burst > 0 && max_keys > 0
+{
+    Throttle { limit, max_keys, secret: std.crypto.SipKey.random()?, full_at: Map.new(), next_free: 0 }
+}
+
+pub fn Throttle.len(t: Throttle) -> u64 { t.full_at.len() }
+
+/// How many seconds `key` must wait before its next try. 0 means it may try now. Counts nothing.
+///
+/// A full table never forgets a key that still has tries to win back. It makes new keys wait.
+pub fn Throttle.wait(mut t: Throttle, key: str, now: u64) -> u64 {
+    let id = t.secret.hash24(key)
+    let ready = match t.full_at.lookup(id) {
+        .Some(full) => std.u64.saturating_sub(full, (t.limit.burst - 1) * t.limit.seconds * SECOND),
+        .None => {
+            if t.full_at.len() < t.max_keys { return 0 }
+            if now >= t.next_free { t.forget_idle(now) }
+            if t.full_at.len() < t.max_keys { return 0 }
+            t.next_free
+        },
+    }
+    if ready <= now { return 0 }
+    (ready - now + SECOND - 1) / SECOND
+}
+
+/// Counts one try. Call it only after `wait` returned 0.
+pub fn Throttle.charge(mut t: Throttle, key: str, now: u64) {
+    let id = t.secret.hash24(key)
+    let old = t.full_at.lookup(id)
+    if old.is_none() && t.full_at.len() >= t.max_keys { return }
+    let full = std.num.max(old ?? 0, now) + t.limit.seconds * SECOND
+    t.full_at.insert(id, full)
+    t.next_free = std.num.min(t.next_free, full)
+}
+
+/// Takes back one try, for a password that turned out to be right.
+pub fn Throttle.refund(mut t: Throttle, key: str) {
+    let id = t.secret.hash24(key)
+    if t.full_at.lookup(id) is .Some(old) {
+        let full = std.u64.saturating_sub(old, t.limit.seconds * SECOND)
+        t.full_at.insert(id, full)
+        t.next_free = std.num.min(t.next_free, full)
+    }
+}
+
+priv fn Throttle.forget_idle(mut t: Throttle, now: u64) {
+    let idle: Vec<u64> = []
+    let next = std.u64.MAX
+    t.full_at.for_each() { id, full =>
+        if full <= now { idle.push(id) } else { next = std.num.min(next, full) }
+    }
+    for id in idle { let _ = t.full_at.remove(id) }
+    t.next_free = next
+}
+
+/// One address guessing one room: 5 tries, then one a minute (1,445 a day).
+pub const PAIR_LIMIT: Limit = Limit { burst: 5, seconds: 60 }
+/// One address across all rooms: 20 tries, then one every 30 s (2,900 a day).
+pub const IP_LIMIT: Limit = Limit { burst: 20, seconds: 30 }
+/// All strangers to one room together: 50 tries, then one every 10 s (8,690 a day).
+pub const ROOM_LIMIT: Limit = Limit { burst: 50, seconds: 10 }
+/// Per table, about 100 bytes a key at most.
+priv const MAX_KEYS: u64 = 100_000
+
+/// The three limits a server applies to joining a room, whether or not the room exists.
+///
+/// An address that has joined a room before is not held to the room's limit, so that strangers
+/// using up that limit cannot lock members out. This memory is lost on restart.
+///
+/// `ip` is the address of the person, not of a reverse proxy. Pass an IPv6 address cut to its
+/// first 64 bits, since one person usually has all of those.
+pub struct Guard {
+    priv pair: Throttle
+    priv ip: Throttle
+    priv room: Throttle
+    priv members: Set<u64>
+}
+
+pub fn Guard.new() -> Guard needs { std.sys.Random } fails { std.os.Errno } {
+    Guard {
+        pair: Throttle.new(PAIR_LIMIT, MAX_KEYS)?,
+        ip: Throttle.new(IP_LIMIT, MAX_KEYS)?,
+        room: Throttle.new(ROOM_LIMIT, MAX_KEYS)?,
+        members: Set.new(),
+    }
+}
+
+/// Call before checking a password. 0 means check it now: the try is already counted, so tries
+/// that are waiting to be checked cannot slip past. Otherwise refuse, and say to wait this many
+/// seconds. Call it only for a password that will really be checked: checking is what keeps
+/// anyone from filling the tables faster than they empty.
+pub fn Guard.attempt(mut g: Guard, room: str, ip: str, now: u64) -> u64 {
+    let pair = pair_key(room, ip)
+    let wait = std.num.max(g.pair.wait(pair, now), g.ip.wait(ip, now))
+    if !g.members.contains(g.pair.secret.hash24(pair)) { wait = std.num.max(wait, g.room.wait(room, now)) }
+    if wait > 0 { return wait }
+    g.pair.charge(pair, now)
+    g.ip.charge(ip, now)
+    g.room.charge(room, now)
+    0
+}
+
+/// Call when the password was right, once for the `attempt` that allowed it.
+pub fn Guard.succeeded(mut g: Guard, room: str, ip: str) {
+    let pair = pair_key(room, ip)
+    g.pair.refund(pair)
+    g.ip.refund(ip)
+    g.room.refund(room)
+    // Only a right password adds to this. Starting again when it is full costs members little.
+    if g.members.len() >= MAX_KEYS { g.members = Set.new() }
+    let _ = g.members.insert(g.pair.secret.hash24(pair))
+}
+
+/// An address has no spaces, so different pairs cannot run together.
+priv fn pair_key(room: str, ip: str) -> str { "$ip $room" }

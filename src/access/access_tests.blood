@@ -1,0 +1,140 @@
+namespace access
+
+priv fn secret(s: str) -> std.Redacted<str> { std.Redacted.new(s.clone()) }
+
+/// Test vectors of the Argon2 reference implementation (P-H-C/phc-winner-argon2, src/test.c).
+test "ROOM-3 published Argon2id vectors verify" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        for stored in [
+            r"$argon2id$v=19$m=65536,t=2,p=1$c29tZXNhbHQ$CTFhFdXPJO1aFaMaO6Mm5c8y7cJHAph8ArZWb2GRPPc",
+            r"$argon2id$v=19$m=256,t=2,p=1$c29tZXNhbHQ$nf65EOgLrQMR/uIPnA4rEsF5h7TKyQwu9U1bMCHGi/4",
+            r"$argon2id$v=19$m=256,t=2,p=2$c29tZXNhbHQ$bQk8UB/VmZZF4Oo79iDXuL5/0ttZwg2f/5U52iv1cDc",
+        ] {
+            assert check(secret("password"), .Some(stored.clone()))?
+            assert !check(secret("passwore"), .Some(stored.clone()))?
+            // The same record with one character near the end of the hash changed.
+            let at = stored.len() - 3
+            let other = if stored[at..at + 1] == "A" { "B" } else { "A" }
+            assert !check(secret("password"), .Some("${stored[0..at]}$other${stored[at + 1..stored.len()]}"))?
+        }
+    }
+}
+
+/// Made with Python's `cryptography` package, with the parameters `hash` uses.
+test "ROOM-3 a hash from another implementation verifies" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        assert check(secret("correct horse ✓"), .Some(PYTHON.clone()))?
+        assert !check(secret("correct horse"), .Some(PYTHON.clone()))?
+    }
+}
+
+test "ROOM-3 the stored text is salted Argon2id in the standard form" {
+    provide { std.sys.Random.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let a = hash(secret("hunter2hunter2"))?
+        let b = hash(secret("hunter2hunter2"))?
+        assert a.starts_with(r"$argon2id$v=19$m=19456,t=2,p=1$")
+        assert a != b && !a.contains("hunter2")
+        assert read(a)?.salt.len() == 16 && read(a)?.tag.len() == 32
+        assert read(a)?.salt != read(b)?.salt
+        assert check(secret("hunter2hunter2"), .Some(a.clone()))?
+        assert check(secret("hunter2hunter2"), .Some(move b))?
+    }
+}
+
+test "ROOM-3 the right password verifies and no other does" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.Random.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let password = t.utf8(40)
+        let stored = hash(secret(password))?
+        assert check(secret(password), .Some(stored.clone()))?
+        let other = t.utf8(40)
+        assert check(secret(other), .Some(stored.clone()))? == (other == password)
+        for near in ["$password ", "$password\0", " $password", "${password}a"] {
+            assert !check(secret(near), .Some(stored.clone()))?
+        }
+    }
+}
+
+test "ROOM-2 a room that does not exist costs what a wrong password costs" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, crypto.awslc.Sys, crypto.awslc.Live } {
+        let stored = hash(secret("the real password"))?
+        let real = read(stored.clone())?
+        let dummy = read(DUMMY)?
+        assert dummy.params == real.params && dummy.salt.len() == real.salt.len() && dummy.tag.len() == real.tag.len()
+        assert !check(secret("a wrong password"), .None)?
+        let wrong = std.u64.MAX
+        let missing = std.u64.MAX
+        for _ in 0..5 {
+            let timer = std.time.Timer.start()
+            assert !check(secret("a wrong password"), .Some(stored.clone()))?
+            wrong = std.num.min(wrong, timer.elapsed_ns())
+            let timer = std.time.Timer.start()
+            assert !check(secret("a wrong password"), .None)?
+            missing = std.num.min(missing, timer.elapsed_ns())
+        }
+        let _ = dbg("ns for a wrong password $wrong, for no room $missing")
+        assert missing * 2 > wrong && wrong * 2 > missing
+    }
+}
+
+priv fn damaged(stored: str) -> bool { (try read(stored)).is_err() }
+
+test "ROOM-3 damaged or absurd records are refused before any work" {
+    let good = r"$argon2id$v=19$m=256,t=2,p=1$c29tZXNhbHQ$nf65EOgLrQMR/uIPnA4rEsF5h7TKyQwu9U1bMCHGi/4"
+    assert !damaged(good)
+    for (from, to) in [("m=256", "m=4294967295"), ("m=256", "m=131073"), ("m=256", "m=99999999999999999999"), ("m=256", "m=7"),
+        ("m=256", "m=+256"), ("m=256", "m="), ("t=2", "t=0"), ("t=2", "t=11"), ("p=1", "p=0"), ("p=1", "p=5"), ("p=1", "p=1,x=1"),
+        ("argon2id", "argon2i"), ("v=19", "v=16"), ("c29tZXNhbHQ", "c29tZQ"), ("c29tZXNhbHQ", "c29tZXNhbHQ="),
+        ("nf65EOgLrQMR/uIPnA4rEsF5h7TKyQwu9U1bMCHGi/4", "nf65EOg"), ("nf65EOgLrQMR/uIPnA4rEsF5h7TKyQwu9U1bMCHGi/4", ""),
+        ("/4", r"/4$"), (r"$argon2id", r"x$argon2id")] {
+        assert damaged(good.replace(from, to))
+    }
+    for junk in ["", r"$", r"$$$$$", "plain text"] { assert damaged(junk) }
+    let long = good.clone()
+    for _ in 0..300 { long.push("A") }
+    assert damaged(long)
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let answer: Option<bool> = try check(secret("password"), .Some("junk"))
+        assert answer.is_none()
+    }
+}
+
+test "ROOM-3 junk records never trap" (seed: u64, mut t: std.Tape) {
+    let pieces = [r"$", ",", "=", "m", "t", "p", "9", "0", "A", "argon2id", "v=19", "é", " "]
+    let good = r"$argon2id$v=19$m=256,t=2,p=1$c29tZXNhbHQ$nf65EOgLrQMR/uIPnA4rEsF5h7TKyQwu9U1bMCHGi/4"
+    for _ in 0..500 {
+        let junk = ""
+        let at = t.pick(good.len())
+        junk.push(good[0..at])
+        for _ in 0..t.pick(5) { junk.push(pieces[t.pick(pieces.len())]) }
+        let rest = at + t.pick(good.len() - at)
+        junk.push(good[rest..good.len()])
+        let _ = damaged(junk)
+        assert damaged(t.utf8(80))
+    }
+}
+
+test "ROOM-3 a wrapped password does not show" {
+    let password = secret("hunter2hunter2")
+    let shown = "$password ${std.text.show(password)} ${std.json.encode(password)}"
+    assert !shown.contains("hunter2") && shown.contains("REDACTED")
+}
+
+test "ROOM-1 room IDs are well formed and distinct" {
+    let seen: Set<str> = Set.new()
+    let letters: Set<u8> = Set.new()
+    for _ in 0..2000 {
+        let id = provide { std.sys.Random.Live } { new_room_id()? }
+        assert core.is_room_id(id)
+        for i in 0..id.len() { let _ = letters.insert(id.byte(i)) }
+        assert seen.insert(move id)
+    }
+    assert letters.len() == 32
+    // Each position varies, so no character is stuck.
+    let positions: Set<str> = Set.new()
+    for id in seen.items_view() {
+        for i in 0..core.ROOM_ID_LEN { let _ = positions.insert("$i:${id[i..i + 1]}") }
+    }
+    assert positions.len() == 26 * 32
+}
+
+priv const PYTHON: str = r"$argon2id$v=19$m=19456,t=2,p=1$AAECAwQFBgcICQoLDA0ODw$G5/4ukE4o/l8b79AgnAYIo4m9M39WmXZBPR/MHLPdCE"

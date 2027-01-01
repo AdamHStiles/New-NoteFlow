@@ -1,0 +1,155 @@
+/// What people may type or upload, shared by the client and the server. No I/O.
+///
+/// "Characters" are graphemes: what a person sees as one. A grapheme can carry any number of
+/// accents, so each such limit also allows at most 16 bytes per character.
+namespace core
+
+@derive(Copy, Eq, Show)
+pub enum BadInput {
+    Blank
+    TooShort
+    TooLong
+    /// A character or a name that is not allowed.
+    Forbidden
+}
+
+pub fn clean_room_name(name: str) -> str fails { BadInput } {
+    let trimmed = trim(name)
+    if !has_visible(trimmed) { fail .Blank }
+    for c in trimmed.chars() {
+        let u: u32 = c
+        if is_control(u) || u == 0x2028 || u == 0x2029 { fail .Forbidden }
+    }
+    if !fits(trimmed, 64) { fail .TooLong }
+    trimmed
+}
+
+/// Kept exactly as typed.
+pub fn clean_password(password: str) -> str fails { BadInput } {
+    if password.len() < 8 { fail .TooShort }
+    if password.len() > 256 { fail .TooLong }
+    password.clone()
+}
+
+/// Refuses characters that cannot be seen, reorder the text around them, or pass for a plain space.
+/// This includes the joiner inside some emoji. Letters that merely look alike are not caught.
+pub fn clean_display_name(name: str) -> str fails { BadInput } {
+    let trimmed = trim(name)
+    if !has_visible(trimmed) { fail .Blank }
+    for c in trimmed.chars() {
+        let u: u32 = c
+        if is_control(u) || is_invisible(u) || (std.text.is_whitespace(c) && u != ' ') { fail .Forbidden }
+    }
+    if !fits(trimmed, 32) { fail .TooLong }
+    trimmed
+}
+
+/// A name that is safe to create inside a folder on Linux and Windows. Never altered.
+pub fn clean_file_name(name: str) -> str fails { BadInput } {
+    if name.is_empty() { fail .Blank }
+    if name.len() > 255 { fail .TooLong }
+    // Windows drops trailing dots and spaces. This also covers "." and "..".
+    if name.ends_with(".") || name.ends_with(" ") { fail .Forbidden }
+    for c in name.chars() {
+        let u: u32 = c
+        if is_control(u) || is_direction(u) || u == '<' || u == '>' || u == ':' || u == '"'
+            || u == '/' || u == '\\' || u == '|' || u == '?' || u == '*' {
+            fail .Forbidden
+        }
+    }
+    if is_device(name) { fail .Forbidden }
+    name.clone()
+}
+
+pub fn clean_chat(text: str) -> str fails { BadInput } {
+    let trimmed = trim(to_lf(text))
+    if !has_visible(trimmed) { fail .Blank }
+    for c in trimmed.chars() {
+        let u: u32 = c
+        if is_control(u) && u != '\n' { fail .Forbidden }
+    }
+    if !fits(trimmed, 4000) { fail .TooLong }
+    trimmed
+}
+
+/// A file's text with LF line endings. `Forbidden` means it is not text.
+pub fn clean_file_text(text: str) -> str fails { BadInput } {
+    if text.contains("\0") { fail .Forbidden }
+    let lf = to_lf(text)
+    if lf.len() > MAX_FILE { fail .TooLong }
+    lf
+}
+
+/// Whether most line breaks are CRLF, so the file can be saved the same way.
+pub fn uses_crlf(text: str) -> bool {
+    let crlf: u64 = 0
+    let lf: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) != '\n' { continue }
+        if i > 0 && text.byte(i - 1) == '\r' { crlf += 1 } else { lf += 1 }
+    }
+    crlf > lf
+}
+
+priv fn to_lf(text: str) -> str { text.replace("\r\n", "\n").replace("\r", "\n") }
+
+/// Without the Unicode white space at both ends.
+priv fn trim(s: str) -> str {
+    let start = s.len()
+    let end: u64 = 0
+    let at: u64 = 0
+    for c in s.chars() {
+        let u: u32 = c
+        let next = at + if u < 0x80 { 1 } else if u < 0x800 { 2 } else if u < 0x10000 { 3 } else { 4 }
+        if !std.text.is_whitespace(c) {
+            if at < start { start = at }
+            end = next
+        }
+        at = next
+    }
+    if start >= end { return "" }
+    s[start..end].clone()
+}
+
+priv fn fits(s: str, chars: u64) -> bool { s.len() <= chars * 16 && std.text.grapheme_count(s) <= chars }
+
+priv fn has_visible(s: str) -> bool {
+    for c in s.chars() {
+        let u: u32 = c
+        if !std.text.is_whitespace(c) && !is_control(u) && !is_invisible(u) { return true }
+    }
+    false
+}
+
+priv fn is_control(u: u32) -> bool { u < 0x20 || (u >= 0x7F && u <= 0x9F) }
+
+/// Marks and overrides that change the direction of the text around them.
+priv fn is_direction(u: u32) -> bool {
+    u == 0x061C || u == 0x200E || u == 0x200F || (u >= 0x202A && u <= 0x202E) || (u >= 0x2066 && u <= 0x2069)
+}
+
+/// Characters that show as nothing or as blank space but are not white space.
+priv fn is_invisible(u: u32) -> bool {
+    is_direction(u)
+        || u == 0x00AD || u == 0x034F || u == 0x115F || u == 0x1160 || u == 0x17B4 || u == 0x17B5
+        || (u >= 0x180B && u <= 0x180F) || (u >= 0x200B && u <= 0x200D) || (u >= 0x2060 && u <= 0x206F)
+        || u == 0x2800 || u == 0x3164 || (u >= 0xFE00 && u <= 0xFE0F) || u == 0xFEFF || u == 0xFFA0
+        || (u >= 0xFFF0 && u <= 0xFFFB) || (u >= 0x1D173 && u <= 0x1D17A) || (u >= 0xE0000 && u <= 0xE0FFF)
+}
+
+/// Windows opens a device instead of a file for these names, with or without an extension.
+priv fn is_device(name: str) -> bool {
+    let end: u64 = 0
+    while end < name.len() && name.byte(end) != '.' { end += 1 }
+    while end > 0 && name.byte(end - 1) == ' ' { end -= 1 }
+    let part = name[0..end].clone()
+    let stem = std.text.ascii_lower_str(part)
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" || stem == "conin$" || stem == "conout$" {
+        return true
+    }
+    if !stem.starts_with("com") && !stem.starts_with("lpt") { return false }
+    match stem[3..stem.len()] {
+        "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³" => true,
+        _ => false,
+    }
+}

@@ -1,1 +1,88 @@
+/// Room IDs and password hashing. No cryptography is written here: Argon2id comes from the
+/// `crypto.Crypto` service.
 namespace access
+
+/// OWASP's recommended minimum for Argon2id: 19 MiB, 2 passes, 1 lane.
+priv const MEM_KIB: u32 = 19_456
+priv const PASSES: u32 = 2
+priv const LANES: u32 = 1
+
+/// Stands in when there is no room, so that the answer takes as long as for a wrong password.
+/// Its cost and lengths must match what `hash` writes.
+priv const DUMMY: str = r"$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
+/// A stored hash that is damaged or asks for more work than we accept.
+@derive(Copy, Eq, Show)
+pub struct BadHash {}
+
+priv struct Stored {
+    params: crypto.argon2.Params
+    salt: Vec<u8>
+    tag: Vec<u8>
+}
+
+/// An unguessable ID for a new room. `core.is_room_id` checks the form.
+pub fn new_room_id() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let id = ""
+    // 32 divides 256, so every character is equally likely.
+    for b in std.sys.Random.bytes(core.ROOM_ID_LEN)? {
+        let at = (b % 32).to_u64()
+        id.push(core.ROOM_ID_ALPHABET[at..at + 1])
+    }
+    id
+}
+
+/// The text to store for a password, with a fresh salt. Slow on purpose.
+pub fn hash(password: std.Redacted<str>) -> str needs { crypto.Crypto, std.sys.Random } fails { crypto.Error, std.os.Errno } {
+    let params = crypto.argon2.Params { mem_kib: MEM_KIB, iterations: PASSES, parallelism: LANES }
+    let salt = std.sys.Random.bytes(16)?
+    let typed = password.expose()
+    let tag = crypto.argon2.hash(typed, salt, params)?
+    let salt = std.enc.base64_str(salt, .StandardNoPad)
+    let tag = std.enc.base64_str(tag, .StandardNoPad)
+    "$$argon2id$$v=19$$m=$MEM_KIB,t=$PASSES,p=$LANES$$$salt$$$tag"
+}
+
+/// Whether `password` matches `stored`. `.None` (no such room) does the same work and is `false`.
+/// Slow on purpose.
+pub fn check(password: std.Redacted<str>, stored: Option<str>) -> bool needs { crypto.Crypto } fails { crypto.Error, BadHash } {
+    let exists = stored.is_some()
+    let record = read(match stored { .Some(s) => s.clone(), .None => DUMMY.clone() })?
+    let typed = password.expose()
+    let tag = crypto.argon2.hash(typed, record.salt, record.params, record.tag.len())?
+    std.crypto.ct_eq(tag, record.tag) && exists
+}
+
+priv fn read(text: str) -> Stored fails { BadHash } {
+    if text.len() > 256 { fail BadHash {} }
+    let part = text.split("$$")
+    if part.len() != 6 || !part[0].is_empty() || part[1] != "argon2id" || part[2] != "v=19" { fail BadHash {} }
+    let cost = part[3].split(",")
+    if cost.len() != 3 { fail BadHash {} }
+    let lanes = number(cost[2], "p=", 1, 4)?
+    let params = crypto.argon2.Params {
+        mem_kib: number(cost[0], "m=", 8 * lanes, 131_072)?.to_u32(),
+        iterations: number(cost[1], "t=", 1, 10)?.to_u32(),
+        parallelism: lanes.to_u32(),
+    }
+    Stored { params, salt: decode(part[4], 8)?, tag: decode(part[5], 16)? }
+}
+
+priv fn number(text: str, prefix: str, min: u64, max: u64) -> u64 fails { BadHash } {
+    if !text.starts_with(prefix) { fail BadHash {} }
+    let digits = text[prefix.len()..text.len()]
+    for i in 0..digits.len() {
+        if digits.byte(i) < '0' || digits.byte(i) > '9' { fail BadHash {} }
+    }
+    let n: Option<u64> = try std.num.parse_u64(digits)
+    match n {
+        .Some(n) if n >= min && n <= max => n,
+        _ => fail BadHash {},
+    }
+}
+
+priv fn decode(text: str, min: u64) -> Vec<u8> fails { BadHash } {
+    let bytes = std.enc.base64_decode_vec(text, .StandardNoPad) catch { std.Malformed { .. } => fail BadHash {} }
+    if bytes.len() < min || bytes.len() > 64 { fail BadHash {} }
+    bytes
+}

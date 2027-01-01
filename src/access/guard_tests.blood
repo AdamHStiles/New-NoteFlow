@@ -1,0 +1,156 @@
+namespace access
+
+priv const DAY: u64 = 86_400
+
+/// Password checks allowed in one day to an attacker who tries every second, as `room` and `ip`.
+priv fn allowed(mut g: Guard, rooms: u64, ips: u64) -> u64 {
+    let n: u64 = 0
+    for s in 0..=DAY {
+        // Keeps trying new keys until one is let through or ten have been refused.
+        for k in 0..10 {
+            let room = "room${(s * 10 + k) % rooms}"
+            let ip = "10.${(s * 10 + k) % ips}"
+            while g.attempt(room, ip, s * SECOND) == 0 { n += 1 }
+        }
+    }
+    n
+}
+
+test "ROOM-3 one address guessing one room gets 1,445 tries a day" {
+    let g = provide { std.sys.Random.Live } { Guard.new()? }
+    assert allowed(mut g, 1, 1) == 1445
+}
+
+test "ROOM-3 one address guessing many rooms gets 2,900 tries a day" {
+    let g = provide { std.sys.Random.Live } { Guard.new()? }
+    assert allowed(mut g, 1_000_000, 1) == 2900
+}
+
+test "ROOM-3 many addresses guessing one room get 8,690 tries a day" {
+    let g = provide { std.sys.Random.Live } { Guard.new()? }
+    assert allowed(mut g, 1, 1_000_000) == 8690
+}
+
+test "ROOM-3 a few quick failures, then longer waits, then recovery" {
+    let g = provide { std.sys.Random.Live } { Guard.new()? }
+    for _ in 0..5 { assert g.attempt("r", "a", 0) == 0 }
+    assert g.attempt("r", "a", 0) == 60
+    assert g.attempt("r", "a", 59 * SECOND + 1) == 1
+    assert g.attempt("r", "a", 60 * SECOND) == 0
+    assert g.attempt("r", "a", 60 * SECOND) == 60
+    // Refused tries cost nothing, and a long quiet spell gives all of them back but no more.
+    for _ in 0..5 { assert g.attempt("r", "a", DAY * SECOND) == 0 }
+    assert g.attempt("r", "a", DAY * SECOND) > 0
+}
+
+test "ROOM-3 right passwords use up nothing" {
+    let g = provide { std.sys.Random.Live } { Guard.new()? }
+    for _ in 0..1000 {
+        assert g.attempt("r", "a", 0) == 0
+        g.succeeded("r", "a")
+    }
+    for _ in 0..5 { assert g.attempt("r", "a", 0) == 0 }
+    assert g.attempt("r", "a", 0) > 0
+}
+
+test "ROOM-3 succeeding in your own room does not reset your guesses at another" {
+    let g = provide { std.sys.Random.Live } { Guard.new()? }
+    for _ in 0..5 { assert g.attempt("victim", "evil", 0) == 0 }
+    for _ in 0..100 {
+        assert g.attempt("mine", "evil", 0) == 0
+        g.succeeded("mine", "evil")
+    }
+    assert g.attempt("victim", "evil", 0) == 60
+    // Nor the budget for the address: 5 are used, so 15 rooms remain.
+    let n: u64 = 0
+    for i in 0..100 { if g.attempt("room$i", "evil", 0) == 0 { n += 1 } }
+    assert n == 15
+}
+
+test "ROOM-3 members keep getting in while many addresses attack their room" {
+    let g = provide { std.sys.Random.Live } { Guard.new()? }
+    assert g.attempt("r", "member", 0) == 0
+    g.succeeded("r", "member")
+    for i in 0..10_000 { let _ = g.attempt("r", "bot$i", SECOND) }
+    // The attack has used everything strangers share.
+    assert g.attempt("r", "stranger", SECOND) == 10
+    assert g.attempt("r", "member", SECOND) == 0
+    g.succeeded("r", "member")
+    assert g.attempt("r", "member", SECOND) == 0
+    g.succeeded("r", "member")
+    // Other rooms are untouched, and once the attack stops a stranger waits 10 s at most.
+    assert g.attempt("other", "stranger", SECOND) == 0
+    assert g.attempt("r", "stranger", 11 * SECOND) == 0
+}
+
+test "ROOM-3 being a member of one room does not lift another room's limit" {
+    let g = provide { std.sys.Random.Live } { Guard.new()? }
+    assert g.attempt("mine", "evil", 0) == 0
+    g.succeeded("mine", "evil")
+    for i in 0..50 { assert g.attempt("victim", "bot$i", 0) == 0 }
+    assert g.attempt("victim", "evil", 0) == 10
+}
+
+test "ROOM-3 a member still cannot guess freely" {
+    let g = provide { std.sys.Random.Live } { Guard.new()? }
+    assert g.attempt("r", "a", 0) == 0
+    g.succeeded("r", "a")
+    for _ in 0..5 { assert g.attempt("r", "a", 0) == 0 }
+    assert g.attempt("r", "a", 0) == 60
+}
+
+test "ROOM-3 a flood of keys cannot grow the table or clear a key under attack" {
+    let t = provide { std.sys.Random.Live } { Throttle.new(Limit { burst: 3, seconds: 100 }, 1000)? }
+    for _ in 0..3 { t.charge("victim", 0) }
+    let refused: u64 = 0
+    for i in 0..200_000 {
+        let key = "key$i"
+        if t.wait(key, SECOND) == 0 { t.charge(key, SECOND) } else { refused += 1 }
+    }
+    assert t.len() == 1000 && refused == 200_000 - 999
+    // Not even a caller that skips `wait` can grow it.
+    t.charge("extra", SECOND)
+    assert t.len() == 1000
+    assert t.wait("victim", SECOND) == 99
+    // A full table makes new keys wait until some key is idle again, and no longer.
+    assert t.wait("new", SECOND) == 100
+    assert t.wait("new", 101 * SECOND) == 0
+    assert t.len() == 1
+    assert t.wait("victim", 101 * SECOND) == 0
+}
+
+test "ROOM-3 a key that has tries to win back survives the clear-out of idle keys" {
+    let t = provide { std.sys.Random.Live } { Throttle.new(Limit { burst: 1, seconds: 10 }, 3)? }
+    t.charge("long", 0)
+    t.charge("long", 10 * SECOND)
+    t.charge("long", 10 * SECOND)
+    t.charge("a", 0)
+    t.charge("b", 5 * SECOND)
+    assert t.wait("c", 9 * SECOND) == 1
+    assert t.wait("c", 10 * SECOND) == 0
+    assert t.len() == 2
+    t.charge("c", 10 * SECOND)
+    assert t.wait("long", 10 * SECOND) == 20
+    assert t.wait("d", 14 * SECOND) == 1
+    assert t.wait("d", 15 * SECOND) == 0
+}
+
+test "ROOM-3 the waits stay right for any sequence of tries" (seed: u64, mut t: std.Tape) {
+    let limit = Limit { burst: 1 + t.pick(5), seconds: 1 + t.pick(30) }
+    let th = provide { std.sys.Random.Live } { Throttle.new(limit, 4)? }
+    let now: u64 = 0
+    let charged: Vec<u64> = [0, 0, 0, 0, 0, 0]
+    for _ in 0..2000 {
+        now += t.pick(20) * SECOND
+        let k = t.pick(6)
+        let key = "k$k"
+        let wait = th.wait(key, now)
+        if wait == 0 {
+            th.charge(key, now)
+            charged[k] += 1
+            // Never more than the burst plus what has refilled since the start.
+            assert charged[k] <= limit.burst + now / SECOND / limit.seconds
+        }
+        assert th.len() <= 4
+    }
+}

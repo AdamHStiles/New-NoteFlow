@@ -2,6 +2,9 @@ Package {
     name: "access"
     version: "0.1.0"
     caps: [.Random]
-    deps: [Dep { name: "crypto", source: .Blood }, Dep { name: "ratelimit", source: .Blood }]
+    test_caps: [.Clock]
+    deps: [Dep { name: "core", caps: [] }, Dep { name: "crypto", source: .Blood }]
     test_deps: [Dep { name: "crypto.awslc", source: .Blood, caps: [.Random], allow_ffi: true }]
+    // Empty, but needed before a test may provide the C-backed crypto.
+    ffi: Ffi {}
 }

@@ -1,0 +1,234 @@
+namespace core
+
+priv fn refused(r: Result<str, BadInput>, why: BadInput) -> bool {
+    match r { .Err(e) => e == why, .Ok(_) => false }
+}
+
+priv fn times(s: str, n: u64) -> str {
+    let all = ""
+    for _ in 0..n { all.push(s) }
+    all
+}
+
+test "ROOM-1 room names are trimmed, 1 to 64 characters, without control characters" {
+    assert clean_room_name("  Study group \n")? == "Study group"
+    assert clean_room_name("\u{3000}x\u{a0}")? == "x"
+    assert clean_room_name(times("é", 64))? == times("é", 64)
+    assert refused(try clean_room_name(times("a", 65)), .TooLong)
+    assert refused(try clean_room_name(""), .Blank)
+    assert refused(try clean_room_name(" \t "), .Blank)
+    assert refused(try clean_room_name("\u{200b}\u{2800}"), .Blank)
+    assert refused(try clean_room_name("a\nb"), .Forbidden)
+    assert refused(try clean_room_name("a\0b"), .Forbidden)
+    assert refused(try clean_room_name("a\u{85}b"), .Forbidden)
+    assert refused(try clean_room_name("a\u{2028}b"), .Forbidden)
+    // One character with endless accents is still too much.
+    assert refused(try clean_room_name("a${times("\u{301}", 600)}"), .TooLong)
+}
+
+test "ROOM-1 passwords are 8 to 256 bytes, kept as typed" {
+    assert clean_password("  pass\tword ")? == "  pass\tword "
+    assert clean_password("12345678")? == "12345678"
+    assert clean_password("éééé")? == "éééé"
+    assert refused(try clean_password("1234567"), .TooShort)
+    assert clean_password(times("a", 256))?.len() == 256
+    assert refused(try clean_password(times("a", 257)), .TooLong)
+    assert refused(try clean_password(times("é", 129)), .TooLong)
+}
+
+test "USER-1 display names are non-blank and cannot disguise themselves" {
+    assert clean_display_name("  Ada Lovelace ")? == "Ada Lovelace"
+    assert clean_display_name("Zoë 李 🦀")? == "Zoë 李 🦀"
+    // 32 characters as a person counts them, though more code points.
+    assert clean_display_name(times("e\u{301}", 32))?.len() == 96
+    assert refused(try clean_display_name(times("a", 33)), .TooLong)
+    assert refused(try clean_display_name("   \u{3000}"), .Blank)
+    assert refused(try clean_display_name("\u{3164}"), .Blank)
+    for bad in ["\0", "\n", "\t", "\u{7f}", "\u{9b}", "\u{ad}", "\u{34f}", "\u{61c}", "\u{115f}", "\u{180e}", "\u{200b}", "\u{200d}",
+        "\u{200e}", "\u{200f}", "\u{2028}", "\u{202a}", "\u{202e}", "\u{2060}", "\u{2066}", "\u{2069}", "\u{2800}", "\u{3164}", "\u{fe0f}",
+        "\u{feff}", "\u{ffa0}", "\u{e0041}", "\u{a0}", "\u{2003}", "\u{202f}", "\u{3000}"] {
+        assert refused(try clean_display_name("Ad${bad}am"), .Forbidden)
+    }
+}
+
+test "FILE-2 names that could leave the folder or upset Windows are refused" {
+    for good in ["a", "main.rs", ".gitignore", "..a", "a..b", "my file.txt", " lead", "résumé.md", "console.log",
+        "com10", "com", "lpt.txt", "auxiliary", "nul_", "x.con", "a b.c"] {
+        assert clean_file_name(good)? == good
+    }
+    for bad in [".", "..", "...", "a.", "a ", " ", "a/b", "/etc/passwd", "../a", "a\\b", "..\\a", "C:", "a:stream", "a\0b", "a\nb",
+        "a\u{7f}", "a\u{85}", "a<b", "a>b", "a\"b", "a|b", "a?b", "a*b", "gpj\u{202e}.exe", "CON", "con", "Con.txt", "PRN", "aux.c",
+        "NUL.tar.gz", "nul .txt", "COM1", "com0.log", "Com9", "LPT1.a.b", "com¹", "lpt³.x", "CONIN$", "conout$.txt"] {
+        assert refused(try clean_file_name(bad), .Forbidden)
+    }
+    assert refused(try clean_file_name(""), .Blank)
+    assert clean_file_name(times("a", 255))?.len() == 255
+    assert refused(try clean_file_name(times("a", 256)), .TooLong)
+    assert refused(try clean_file_name(times("é", 128)), .TooLong)
+}
+
+priv fn stays_inside(name: str) -> bool {
+    let path = std.path.join("/srv/room", name)
+    let parent: Option<str> = try std.path.parent(path)
+    std.path.normalize(path) == path && parent == .Some("/srv/room") && !name.contains("\\") && !name.contains(":")
+}
+
+priv fn junk(mut t: std.Tape, max: u64) -> str {
+    let pieces = ["a", "B", "1", " ", ".", "..", "/", "\\", ":", "\0", "\n", "\r", "\t", "é", "e\u{301}", "🦀", "\u{200b}",
+        "\u{202e}", "\u{a0}", "\u{3000}", "con", "com1", "*", "<", "wss://", "ws://", "localhost", "[", "]", "@", "#", "?", "%", "-",
+        "/r/", "0123456789abcdefghjkmnpqrs", "127.0.0.1", "::"]
+    let s = ""
+    for _ in 0..t.pick(max) {
+        if t.pick(8) == 0 { s.push(t.utf8(6)) } else { s.push(pieces[t.pick(pieces.len())]) }
+    }
+    s
+}
+
+test "FILE-2 every accepted file name stays directly inside its folder" {
+    let reach = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "accepted")
+    reach.expect(.Sometimes, "refused")
+    verify.property(seed: 31, trials: 5000) { mut t =>
+        let name = junk(mut t, 5)
+        match try clean_file_name(name) {
+            .Ok(clean) => {
+                reach.sometimes("accepted", true)
+                clean == name && stays_inside(clean)
+            },
+            .Err(_) => {
+                reach.sometimes("refused", true)
+                true
+            },
+        }
+    }
+    reach.assert_all()
+}
+
+priv fn stable(r: Result<str, BadInput>, again: |str| -> Result<str, BadInput>) -> bool {
+    match r {
+        .Err(_) => true,
+        .Ok(clean) => match again(clean) { .Ok(twice) => twice == clean, .Err(_) => false },
+    }
+}
+
+test "cleaned names are stable when cleaned again, and junk never traps" {
+    verify.property(seed: 32, trials: 3000) { mut t =>
+        let s = junk(mut t, 14)
+        stable(try clean_room_name(s)) { x => try clean_room_name(x) }
+            && stable(try clean_password(s)) { x => try clean_password(x) }
+            && stable(try clean_display_name(s)) { x => try clean_display_name(x) }
+            && stable(try clean_file_name(s)) { x => try clean_file_name(x) }
+            && stable(try clean_chat(s)) { x => try clean_chat(x) }
+            && stable(try clean_file_text(s)) { x => try clean_file_text(x) }
+    }
+}
+
+test "CHAT-1 messages are trimmed, not blank, and may have line breaks" {
+    assert clean_chat(" \n\thello\r\nthere\rfriend \n")? == "hello\nthere\nfriend"
+    assert clean_chat("👨‍👩‍👧 hi")? == "👨‍👩‍👧 hi"
+    assert refused(try clean_chat(""), .Blank)
+    assert refused(try clean_chat(" \r\n\t "), .Blank)
+    assert refused(try clean_chat("\u{200b}\n\u{feff}"), .Blank)
+    assert refused(try clean_chat("a\0b"), .Forbidden)
+    assert refused(try clean_chat("a\tb"), .Forbidden)
+    assert refused(try clean_chat("a\u{1b}[2J"), .Forbidden)
+    assert clean_chat(times("é", 4000))?.len() == 8000
+    assert clean_chat("  ${times("a", 4000)}  ")?.len() == 4000
+    assert refused(try clean_chat(times("a", 4001)), .TooLong)
+}
+
+test "FILE-1 file text gets LF line endings, is limited and holds no NUL" {
+    assert clean_file_text("a\r\nb\rc\nd\r\r\n")? == "a\nb\nc\nd\n\n"
+    assert clean_file_text("")? == ""
+    assert clean_file_text("\t\u{1b}é ")? == "\t\u{1b}é "
+    assert refused(try clean_file_text("a\0"), .Forbidden)
+    let full = times("abcdefghij", MAX_FILE / 10)
+    assert clean_file_text(full)?.len() == MAX_FILE
+    assert refused(try clean_file_text("${full}x"), .TooLong)
+}
+
+test "FILE-3 a file's line endings are recognised" {
+    assert uses_crlf("a\r\nb\r\n")
+    assert uses_crlf("a\r\nb\r\nc\n")
+    assert !uses_crlf("a\nb\n")
+    assert !uses_crlf("a\r\nb\n")
+    assert !uses_crlf("no breaks")
+    assert !uses_crlf("\n")
+    assert !uses_crlf("")
+}
+
+priv const ID: str = "0123456789abcdefghjkmnpqrs"
+
+priv fn reads(link: str) -> bool { (try RoomUrl.parse(link)).is_ok() }
+
+test "ROOM-1 room links are read strictly" {
+    let u = RoomUrl.parse(" wss://Notes.Example.com:8443/r/$ID\n")?
+    assert u == RoomUrl { secure: true, host: "notes.example.com", port: .Some(8443), room: ID.clone() }
+    assert u.to_str()? == "wss://notes.example.com:8443/r/$ID"
+    for good in ["wss://example.com", "wss://10.0.0.1", "wss://[2001:db8::1]:1", "wss://a-1.b:65535", "ws://localhost", "ws://LOCALHOST:8000",
+        "ws://127.0.0.1:9", "ws://127.1.2.3", "ws://[::1]:80", "wss://xn--bcher-kva.example"] {
+        assert reads("$good/r/$ID")
+    }
+    for bad in ["ws://example.com", "ws://localhost.evil.com", "ws://127.0.0.1.evil.com", "ws://127.evil.com", "ws://10.0.0.1",
+        "ws://[::2]", "ws://127.1", "ws://2130706433", "ws://0x7f.0.0.1", "ws://127.000.0.1", "ws://localhost.", "http://example.com",
+        "https://example.com", "WSS://example.com", "wss:/example.com", "wss:example.com", "wss://", "wss://:80",
+        "wss://user@example.com", "ws://localhost@evil.com", "ws://user:pw@localhost", "wss://example.com:", "wss://example.com:0",
+        "wss://example.com:65536", "wss://example.com:080", "wss://example.com:+80", "wss://example.com:80:80", "wss://exa mple.com",
+        "wss://example..com", "wss://-a.com", "wss://a-.com", "wss://a_b.com", "wss://éxample.com", "wss://exa%6dple.com",
+        "wss://example.com\\@evil.com", "wss://[::1", "wss://[example.com]", "wss://[::1]x", "wss://[fe80::1%eth0]", "wss://::1",
+        "wss://999.1.1.1", "wss://a.1"] {
+        assert !reads("$bad/r/$ID")
+    }
+    for tail in ["", "/", "/r", "/r/", "/r/$ID/", "/r/$ID?x=1", "/r/$ID#x", "/r/$ID/x", "/R/$ID", "//r/$ID", "/x/../r/$ID", "/r/${ID}a",
+        "/r/0123456789abcdefghjkmnpqr", "/r/0123456789abcdefghjkmnpqri", "/r/0123456789ABCDEFGHJKMNPQRS", "?a=/r/$ID", "#/r/$ID"] {
+        assert !reads("wss://example.com$tail")
+    }
+    assert !reads("wss://${times("a.", 300)}com/r/$ID")
+    assert (try RoomUrl { secure: false, host: "example.com", port: .None, room: ID.clone() }.to_str()).is_err()
+    assert (try RoomUrl { secure: true, host: "Example.com", port: .None, room: ID.clone() }.to_str()).is_err()
+    assert (try RoomUrl { secure: true, host: "a.com/r/$ID", port: .None, room: ID.clone() }.to_str()).is_err()
+    assert (try RoomUrl { secure: true, host: "a.com", port: .Some(0), room: ID.clone() }.to_str()).is_err()
+}
+
+test "ROOM-1 room links round-trip" {
+    verify.property(seed: 33, trials: 2000) { mut t =>
+        let secure = t.bool()
+        let hosts = if secure {
+            ["example.com", "a.b-c.d9", "192.168.0.255", "[2001:db8::7]", "localhost"]
+        } else {
+            ["localhost", "127.0.0.1", "127.255.0.9", "[::1]", "localhost"]
+        }
+        let room = ""
+        for _ in 0..ROOM_ID_LEN {
+            let at = t.pick(ROOM_ID_ALPHABET.len())
+            room.push(ROOM_ID_ALPHABET[at..at + 1])
+        }
+        let port: Option<u16> = if t.bool() { .Some(t.uint_span(1, 65535).to_u16()) } else { .None }
+        let u = RoomUrl { secure, host: hosts[t.pick(hosts.len())].clone(), port, room }
+        match try u.to_str() {
+            .Ok(link) => (match try RoomUrl.parse(link) { .Ok(back) => back == u, .Err(_) => false }),
+            .Err(_) => false,
+        }
+    }
+}
+
+test "junk never reads as an unsafe link" {
+    let reach = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "accepted")
+    verify.property(seed: 34, trials: 5000) { mut t =>
+        let schemes = ["ws://", "wss://", ""]
+        let scheme = schemes[t.pick(3)]
+        let host = junk(mut t, 4)
+        let tail = if t.bool() { "/r/$ID" } else { junk(mut t, 4) }
+        match try RoomUrl.parse("$scheme$host$tail") {
+            .Ok(u) => {
+                reach.sometimes("accepted", true)
+                let local = u.host == "localhost" || u.host == "[::1]" || u.host.starts_with("127.")
+                is_room_id(u.room) && !u.host.contains("@") && !u.host.contains("/") && (u.secure || local)
+                    && (try u.to_str()).is_ok()
+            },
+            .Err(_) => true,
+        }
+    }
+    reach.assert_all()
+}
