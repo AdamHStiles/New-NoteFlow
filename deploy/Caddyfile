@@ -1,0 +1,4 @@
+# Goes in /etc/caddy/. Use your own domain: Caddy gets its certificate by itself.
+notes.example.com {
+	reverse_proxy 127.0.0.1:8080
+}

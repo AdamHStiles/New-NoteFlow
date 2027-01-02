@@ -9,6 +9,7 @@
   xwin.py TITLE scroll X Y N [shift]  (N wheel notches at X Y; positive scrolls down)
   xwin.py TITLE type TEXT
   xwin.py TITLE key NAME [ctrl] [shift]   (X11 key names: Return, BackSpace, Left, z)
+  xwin.py TITLE lag X Y W H N  (type N letters, timing how long each takes to show in that area)
 
 TITLE@2 is the second oldest window with that title.
 Start the app with WAYLAND_DISPLAY unset, or it opens a Wayland window this cannot find.
@@ -17,7 +18,7 @@ import ctypes as C
 import sys
 import time
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 X = C.CDLL("libX11.so.6")
 W, P, I, U, L = C.c_ulong, C.c_void_p, C.c_int, C.c_uint, C.c_ulong
@@ -69,7 +70,7 @@ def find(d, w, title):
     return sorted(found + [f for i in range(n.value) for f in find(d, kids[i], title)])
 
 
-def send(d, w, kind, mask, x=0, y=0, state=0, detail=0):
+def send(d, w, kind, mask, x=0, y=0, state=0, detail=0, pause=0.03):
     root = X.XDefaultRootWindow(d)
     rx, ry, child = I(), I(), W()
     X.XTranslateCoordinates(d, w, root, x, y, C.byref(rx), C.byref(ry), C.byref(child))
@@ -78,7 +79,7 @@ def send(d, w, kind, mask, x=0, y=0, state=0, detail=0):
                     x, y, rx.value, ry.value, state, detail, 1)
     X.XSendEvent(d, w, 0, mask, C.byref(e))
     X.XSync(d, 0)
-    time.sleep(0.03)
+    time.sleep(pause)
 
 
 def press(d, w, keysym, state=0):
@@ -109,6 +110,26 @@ def main():
         i = X.XGetImage(d, w, 0, 0, g[0].value, g[1].value, 0xFFFFFFFF, 2).contents
         Image.frombytes("RGB", (i.w, i.h), C.string_at(i.data, i.bpl * i.h), "raw", "BGRX", i.bpl).save(args[0])
         print(f"saved {args[0]} {i.w}x{i.h}")
+    elif verb == "lag":
+        x, y, width, height, count = map(int, args)
+        def look():
+            i = X.XGetImage(d, w, x, y, width, height, 0xFFFFFFFF, 2).contents
+            pixels = C.string_at(i.data, i.bpl * i.h)
+            X.XDestroyImage(C.byref(i))
+            return Image.frombytes("RGB", (i.w, i.h), pixels, "raw", "BGRX", i.bpl).convert("L")
+        code, times = X.XKeysymToKeycode(d, ord("m")), []
+        for _ in range(count):
+            before, start = look(), time.monotonic()
+            send(d, w, 2, 1, detail=code, pause=0)
+            send(d, w, 3, 2, detail=code, pause=0)
+            # A blinking cursor changes fewer pixels than this.
+            while sum(ImageChops.difference(before, look()).point(lambda v: v > 24, "1").histogram()[1:]) <= 60:
+                if time.monotonic() - start > 5:
+                    sys.exit("nothing changed in 5 seconds")
+            times.append((time.monotonic() - start) * 1000)
+            time.sleep(0.15)
+        times.sort()
+        print(f"key to screen: half within {times[count // 2]:.0f} ms, slowest {times[-1]:.0f} ms")
     elif verb == "click":
         x, y = int(args[0]), int(args[1])
         rest = args[2:]

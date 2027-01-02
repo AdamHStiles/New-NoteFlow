@@ -199,6 +199,77 @@ test "SYNC-1 sim: a frozen connection is given up once, and a new one works" (se
     }
 }
 
+test "SYNC-1 sim: a server that takes the call and says nothing is one loss after ten seconds" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.TlsRoots.Empty, http.LiteralLookup, tls.Disabled } {
+        std.sim.Env.seed(1)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let link = Link.new()?
+        defer link.close()
+        let heard: Vec<Event> = []
+        link.connect(here(std.sys.Net.local_port(listener)?, "room"))
+        for i in 0..300 {
+            link.turn(0, mut heard)?
+            std.sim.Env.advance_ns(100_000_000)
+            if i == 90 { assert heard == [] }
+        }
+        assert heard == [.Lost]
+    }
+}
+
+test "a link without a port means the usual one" {
+    let url = core.RoomUrl { port: .None, ..here(1, "r") }
+    assert port_of(url) == 80
+    url.secure = true
+    assert port_of(url) == 443
+    url.port = .Some(8443)
+    assert port_of(url) == 8443
+}
+
+test "a message larger than the network takes at once goes on as soon as there is room" {
+    let (waited, got): (u64, u64) = (0, 0)
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, tls.Disabled, socket.PeerLookup } {
+        let ports = std.sync.Channel.new<u16>(1)
+        defer std.sync.Channel.release(move ports)
+        let link = Link.new()?
+        defer link.close()
+        scope {
+            let server = fork { length_of_first(ports) }
+            link.connect(here(ports.recv() ?? 0, "room"))
+            let heard: Vec<Event> = []
+            while heard.is_empty() { let _ = try link.turn(SECOND, mut heard) }
+            link.send("x".repeat(30_000_000))
+            while link.ws.has_tx() && waited < 3 {
+                let before = std.sys.Clock.now()
+                let _ = try link.turn(3 * SECOND, mut heard)
+                // The server reads all the time, so only a link that is not looking waits this long.
+                if std.sys.Clock.now() - before >= 3 * SECOND { waited += 1 }
+            }
+            got = server.join().unwrap_or(0)
+        }
+    }
+    assert waited == 0 && got == 30_000_000
+}
+
+/// Serves until a message has arrived, or for 20 seconds, and returns how long it was.
+fn length_of_first(ports: std.sync.Channel<u16>) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, socket.PeerLookup } {
+    defer ports.close()
+    let got: Option<u64> = try {
+        let server = socket.Server.bind(std.sys.SocketAddr.localhost(0), socket.Config { max_message_bytes: 33_000_000 })?
+        defer server.close()
+        let _ = ports.try_send(server.port())
+        let by = std.sys.Clock.now() + 20 * SECOND
+        let seen: Vec<socket.Event> = []
+        let n: u64 = 0
+        while n == 0 && std.sys.Clock.now() < by {
+            server.turn(SECOND / 10, mut seen)?
+            for e in seen { if e is .Text { text, .. } { n = text.len() } }
+        }
+        n
+    }
+    got ?? 0
+}
+
 fn Link.local_port(l: Link) -> u16 needs { std.sys.Net } {
     if l.wire is .Plain { fd } { std.sys.Net.local_port(fd) ?? 0 } else { 0 }
 }

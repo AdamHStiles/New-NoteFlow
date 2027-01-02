@@ -1,0 +1,19 @@
+# Goes in /etc/systemd/system/
+[Unit]
+Description=NoteFlow server
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/noteflow-server --listen 127.0.0.1:8080 --behind-proxy --db /var/lib/noteflow/noteflow.db
+Restart=on-failure
+DynamicUser=yes
+StateDirectory=noteflow
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+
+[Install]
+WantedBy=multi-user.target

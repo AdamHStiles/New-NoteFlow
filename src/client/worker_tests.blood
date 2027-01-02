@@ -66,7 +66,8 @@ fn use_a_line(line: Line, port: u16) -> bool needs { std.sys.Net, std.sys.Poll, 
     let url = here(port, "")
     let ann = Session.create("First", "password", "ann")
     if !until(mut ann, line, url, mut turn, { s => s.status() == .Online })? { return false }
-    let _ = ann.add_file("a.txt", "x".repeat(3_000_000))
+    // Ten million bytes once escaped, which no socket takes in one go.
+    let _ = ann.add_file("a.txt", "\n".repeat(4_900_000))
     if !until(mut ann, line, url, mut turn, { s => s.files().len() == 1 })? { return false }
     let file = ann.files()[0].id
     ann.open(file)
@@ -85,4 +86,37 @@ test "ROOM-4 the connection's thread wakes the window, and changing rooms leaves
         let port: u16 = 0
         assert while_serving(std.path.join(dir.path(), "nf.db"), mut port) { p => work_with_a_line(p) ?? false }
     }
+}
+
+test "events of an earlier connection are dropped, and the bell goes quiet" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, tls.Disabled } {
+        let line = Line.new()?
+        defer line.close()
+        let closed = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(closed) ?? 1
+        std.sys.Net.close_quiet(move closed)
+        scope {
+            let worker = fork { line.work() }
+            line.connect(1, here(port, "r"))
+            let first = rings(line, 10_000) ?? false
+            let old = line.take(2)
+            let still = rings(line, 0) ?? true
+            line.connect(3, here(port, "r"))
+            let second = rings(line, 10_000) ?? false
+            let new = line.take(3)
+            line.stop()
+            worker.join()
+            assert first && old == [] && !still
+            assert second && new == [.Lost]
+        }
+    }
+}
+
+fn rings(l: Line, ms: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { let _ = (try std.sys.Poll.close(mut poll)).is_ok() }
+    std.sys.Poll.register(mut poll, l.bell(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let ready: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(ms * 1_000_000))?
+    !ready.is_empty()
 }

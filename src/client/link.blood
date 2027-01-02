@@ -64,13 +64,15 @@ pub fn Link.connect(mut l: Link, url: core.RoomUrl)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
     l.hang_up()
     l.url = url.clone()
-    let port = l.url.port ?? (if l.url.secure { 443 } else { 80 })
+    let port = port_of(url)
     let found: Option<Vec<std.sys.SocketAddr>> = try { std.sys.SocketAddr.from_dns(http.HostLookup.resolve(l.url.host)?, port)? }
     l.addresses = found ?? []
     l.addresses.reverse()
     l.give_up_at = 1
     l.next_address()
 }
+
+priv fn port_of(url: core.RoomUrl) -> u16 { url.port ?? (if url.secure { 443 } else { 80 }) }
 
 /// Queues a message. It goes out in `turn`, or never if the connection ends first.
 pub fn Link.send(mut l: Link, text: str) needs { std.sys.Random } {
