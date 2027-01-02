@@ -28,6 +28,10 @@ pub struct Theme {
     pub addition: ui.Color
     pub deletion: ui.Color
     pub font_size: f32 = 13.0
+    /// A multiple of `font_size`.
+    pub line_height: f32 = 1.5
+    /// Must be monospaced. See `Font` for one of your own.
+    pub face: u8 = ui.FACE_MONO
 }
 
 priv fn rgb(r: u8, g: u8, b: u8) -> ui.Color { ui.Color.srgb(r, g, b, 1.0) }
@@ -272,10 +276,10 @@ priv fn push_run(mut out: Vec<Run>, mut text: str, layout: Layout, y: f32, first
 /// Draws the editor, filling the space it is given. `wrap` turns its messages into the app's,
 /// and `key` tells panes apart.
 pub fn Pane.draw<M: std.Clone>(p: Pane, mut v: ui.View<M>, key: str, label: str, theme: Theme, wrap: |move Msg| -> M) {
-    let font = ui.Font.sized(theme.font_size, ui.FACE_MONO)
+    let font = ui.Font.sized(theme.font_size, theme.face)
     let sample = "00000000000000000000000000000000"
     let cell_w = v.measure_text(sample, font) / sample.len().to_f32()
-    let line_h = (theme.font_size * 1.4).floor() + 1.0
+    let line_h = (theme.font_size * theme.line_height).floor() + 1.0
     let window_w = v.width()
     let window_h = v.height()
     // The node's size is only known from events. Until then, and across window resizes, guess

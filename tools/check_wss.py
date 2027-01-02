@@ -18,7 +18,7 @@ def sh(*args, **kw):
 def certificates(d):
     """A certificate authority, and a certificate from it for localhost."""
     new = ["openssl", "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"]
-    sh(*new, "-x509", "-days", "2", "-subj", "/CN=NoteFlow test", "-keyout", f"{d}/ca.key", "-out", f"{d}/ca.pem")
+    sh(*new, "-x509", "-days", "2", "-subj", "/CN=Samepage test", "-keyout", f"{d}/ca.key", "-out", f"{d}/ca.pem")
     sh(*new, "-subj", "/CN=localhost", "-keyout", f"{d}/srv.key", "-out", f"{d}/srv.csr")
     with open(f"{d}/ext", "w") as f:
         f.write("subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\nbasicConstraints=CA:FALSE\n")

@@ -3,7 +3,7 @@ namespace server
 @derive(cli.Command)
 priv struct Cli {
     @cli.Command(default: "127.0.0.1:8080", value_name: "ADDRESS", help: "where to listen. Put a reverse proxy in front to offer wss:// to other machines") listen: str,
-    @cli.Command(default: "noteflow.db", value_name: "FILE", help: "the database, created if missing") db: str,
+    @cli.Command(default: "samepage.db", value_name: "FILE", help: "the database, created if missing") db: str,
     @cli.Command(help: "take each client's address from X-Forwarded-For. Only when a proxy is the sole way in") behind_proxy: bool,
 }
 
@@ -36,7 +36,7 @@ priv fn start(address: std.sys.SocketAddr, behind_proxy: bool) -> u8
     try {
         let sockets = socket.Server.bind(address, config)?
         defer sockets.close()
-        std.sys.Stdio.eprintln("NoteFlow server on port ${sockets.port()}")
+        std.sys.Stdio.eprintln("Samepage server on port ${sockets.port()}")
         serve(mut sockets, trusted, std.sync.Atomic.new(false))?
         0
     } catch {

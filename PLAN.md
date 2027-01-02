@@ -1,6 +1,6 @@
-# NoteFlow rewrite plan
+# Samepage plan
 
-NoteFlow is a desktop code editor where people in a room edit the same files at once and chat beside them. Each room has its own URL and password.
+Samepage is a desktop code editor where people in a room edit the same files at once and chat beside them. Each room has its own URL and password. It is a rewrite of NoteFlow, the "old app" below.
 
 ## Requirements
 
@@ -54,17 +54,17 @@ src/
   workspace.blood
   core/     edits, merging, client and server sync logic, messages   (pure, caps: [])
   store/    rooms, files, edits and messages in SQLite
-  socket/   WebSocket event loop, knows nothing about NoteFlow
+  socket/   WebSocket event loop, knows nothing about Samepage
   access/   password hashing, room IDs, slowing down guesses
   server/   joins the three together
-  editor/   reusable code editor for Blood's `ui`, knows nothing about NoteFlow
+  editor/   reusable code editor for Blood's `ui`, knows nothing about Samepage
   client/   native window and connection, uses `core` and `editor`
 ```
 
 - **Merging: operational transformation with one server order per file.** The server numbers each accepted edit. Clients adjust their unacknowledged edits around incoming ones. This is simpler than a CRDT because we always have a server, and small enough to model-check.
 - **Sync logic has no I/O.** Client and server sync are plain functions: state and message in, new state and replies out. The tests run the same code that ships.
 - **Each edit carries** a client ID, a sequence number and the revision it was based on. The server uses the first two to ignore resends.
-- **`core` owns the shared text** and decides what undo reverts. The editor shows that text and manages the cursor and selection. Files use LF line endings inside NoteFlow.
+- **`core` owns the shared text** and decides what undo reverts. The editor shows that text and manages the cursor and selection. Files use LF line endings inside Samepage.
 - **Server connections:** one event loop over plain sockets, with a no-I/O state machine per connection. A client that falls too far behind is dropped and reconnects.
 - **Client connection:** `http.WsClient` (no I/O) driven by our own loop, not the blocking `WsConn`, so client and server can share a simulated run.
 - **Editor: a separate package others can use**, as QScintilla was for the old app. It never imports `core`, `server` or `client`. The app gives it text and colours; it reports each local edit and accepts edits from outside without losing the cursor. Blood's `v.editor` has no colours or line numbers, cannot both wheel-scroll and follow the cursor, and fails above 1 MiB.
@@ -105,7 +105,7 @@ Each phase ends with `blood test`, `blood check` and `blood lint` passing.
 
 **3. Server. Done.** `store`, `socket` and `access`, joined in `server`. EDIT-5, SYNC-3, STORE-\*, ROOM-1 to ROOM-4, FILE-1, FILE-2 and CHAT-1 pass on the server. `socket` is tested on the simulated network, the server's decisions in random sessions with drops and failing saves, and the whole server over real sockets. The shared interfaces are `src/core/message.blood` and `src/store/store.blood`.
 
-To run it: `blood build server.main -o ../build/noteflow-server` in `src/`, then `build/noteflow-server --help`.
+To run it: `blood build server.main -o ../build/samepage-server` in `src/`, then `build/samepage-server --help`.
 
 What the client has to do:
 - Wait for `Joined` before sending anything large. Until then the server refuses messages over 64 KiB.
@@ -116,7 +116,7 @@ What the client has to do:
 Choices made here: uploading a file name that already exists in the room is refused, since replacing it would throw away other people's edits. Clients never see each other's IDs, because an ID is what lets a client resume its own edits. Opening a file loads only its latest snapshot and the edits since. Older edits stay on disk, for clients that come back from further behind. A room holds at most 200 files.
 
 **4. Client. Built, in two steps:**
-- **4a. Editor package. Done.** Visible rows only, colours, line numbers, cursor, selection, scrolling, clipboard. Before building it, try what phase 0 did not: clipboard access, drag selection, and waking the window when network data arrives (`Window.watch_fd` looks right). *Done when* it has its own tests, README and a small example app that runs without NoteFlow.
+- **4a. Editor package. Done.** Visible rows only, colours, line numbers, cursor, selection, scrolling, clipboard. Before building it, try what phase 0 did not: clipboard access, drag selection, and waking the window when network data arrives (`Window.watch_fd` looks right). *Done when* it has its own tests, README and a small example app that runs without Samepage.
   The interface is in `src/editor/editor.blood`. Built at the same time: text and commands (`editor.blood`), colours (`highlight.blood`), and drawing, mouse, clipboard and the example app (`view.blood`, `example/`). Undo lives in `core` (`src/core/history.blood`, done; EDIT-6 passes there), so the editor only reports that the user asked for it.
 - **4b. The app. Done.** `src/app/`, on top of `src/client/` (the connection and its thread). Screens to create and join a room, files, editor, chat, status. *Done when* the remaining requirements pass headlessly and two real windows can edit one file.
 
@@ -125,6 +125,12 @@ Choices made here: uploading a file name that already exists in the room is refu
 - **`wss://`:** `tools/check_wss.py` runs the server, an encrypting proxy and the client code together, and checks that an unknown certificate is refused. It also worked by hand through a real Caddy.
 - **Load:** `src/client/load/`. With 200 people in 5 rooms making 996 edits a second, every edit was saved within 5 ms. Letting all 200 in at once took 9 seconds, as checking a password is slow on purpose.
 - **Large files:** in a 4.7 MB code file a key takes about 30 ms to show (measured with `tools/xwin.py TITLE lag`), and 116 ms at the end of a single 4.7 MB line.
+
+**6. Name, look and README. Done.**
+- **Name:** NoteFlow became Samepage.
+- **Look:** warm paper colours, light first, in `src/app/paper.blood` and `src/app/screen.blood`. Tabs can be closed, and a status bar shows the connection, the people, the cursor's place and the kind of file.
+- **Fonts:** JetBrains Mono for code and Inter for the rest, from `assets/fonts/`. They ship with the app, which uses the system's fonts if they are missing.
+- **Typing after the redesign:** 26 ms in the 4.7 MB code file and still 116 ms at the end of the single long line. The README has all measurements.
 
 Known limits: Chinese, Japanese and emoji show as boxes without the fonts for them, and screen readers have not been tried.
 

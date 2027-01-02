@@ -1,4 +1,4 @@
-# NoteFlow
+# Samepage
 
 - Use the `blood` skill for every coding task, including in subagents.
 - `NoteFlow/` is the old app. Read it only to learn what a feature should do. Never copy or port its code, structure or protocol.

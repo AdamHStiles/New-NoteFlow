@@ -135,7 +135,7 @@ fn through_a_restart(path: str) -> bool
 
 test "SYNC-1 SYNC-2 two people share a 5 MB file through a server restart" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, tls.Disabled, socket.PeerLookup, crypto.awslc.Sys, crypto.awslc.Live } {
-        let dir = std.r#test.TempDir.with_prefix("noteflow-client")?
+        let dir = std.r#test.TempDir.with_prefix("samepage-client")?
         defer dir.close_quiet()
         assert through_a_restart(std.path.join(dir.path(), "nf.db"))?
     }

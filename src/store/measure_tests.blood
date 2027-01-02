@@ -15,7 +15,7 @@ fn timed_load(path: str, file: u64, since: u64, want: u64, what: str) needs { st
 
 test "STORE-1 a file with 10,000 edits loads, with and without a snapshot" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let dir = std.r#test.TempDir.with_prefix("noteflow-store-")?
+        let dir = std.r#test.TempDir.with_prefix("samepage-store-")?
         defer dir.close()?
         let path = "${dir.path()}/nf.db"
         // 100 KB to start with, then one typed character per edit.

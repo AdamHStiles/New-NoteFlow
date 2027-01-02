@@ -13,6 +13,8 @@ pub enum Msg {
     Leave
     // In a room.
     Pick { file: u64 }
+    /// Close a tab.
+    Shut { file: u64 }
     Code { file: u64, msg: editor.Msg }
     Draft { text: str }
     Say
@@ -51,6 +53,8 @@ pub struct Visit {
     pub inside: bool = false
     pub panes: Map<u64, editor.Pane> = Map.new()
     pub shown: Option<u64> = .None
+    /// The open files, in the order they were opened.
+    pub tabs: Vec<u64> = []
     pub draft: str = ""
     /// Messages scrolled back from the latest.
     pub back: u64 = 0
@@ -91,7 +95,7 @@ priv const ANY_ROOM: str = "00000000000000000000000000"
 const MAX_ENTRIES: u64 = 200
 
 pub fn App.new(home: str, zone: i64) -> App {
-    App { form: Form {}, visit: .None, panel: .None, note: "", notes: 0, light: false, home: home.clone(), zone, turn: 0, closing: .None }
+    App { form: Form {}, visit: .None, panel: .None, note: "", notes: 0, light: true, home: home.clone(), zone, turn: 0, closing: .None }
 }
 
 /// Whether time has to pass for the next thing to happen.
@@ -114,6 +118,7 @@ pub fn App.update(mut a: App, move msg: Msg, line: client.Line, mut clip: editor
         .Start => a.start(),
         .Leave => a.leave(line),
         .Pick { file } => a.pick(file, mut cmds),
+        .Shut { file } => a.shut(file, mut cmds),
         .Code { file, msg: m } => a.code(file, move m, mut clip, mut cmds),
         .Draft { text } => a.with_visit { mut v => v.draft = text.clone() },
         .Say => a.say(mut cmds),
@@ -287,7 +292,7 @@ priv fn App.sync(mut a: App, line: client.Line, mut cmds: ui.Cmds<Msg>) needs { 
 
 fn explain(why: core.Refusal) -> str {
     match why {
-        .Protocol => "This server needs a different version of NoteFlow.",
+        .Protocol => "This server needs a different version of Samepage.",
         .WrongRoomOrPassword => "No such room, or the password is wrong.",
         .TryLater { seconds } => if seconds < 100 { "Too many tries. Try again in $seconds seconds." } else { "Too many tries. Try again in ${seconds / 60 + 1} minutes." },
         .BadRoomName => "The server does not accept that room name.",
@@ -313,7 +318,29 @@ priv fn App.pick(mut a: App, file: u64, mut cmds: ui.Cmds<Msg>) {
     a.with_visit { mut v => v.pick(file, mut cmds) }
 }
 
+/// Closing a file drops what has not been saved, so that has to wait.
+priv fn App.shut(mut a: App, file: u64, mut cmds: ui.Cmds<Msg>) {
+    if !a.is_saved() {
+        a.say_note("Your latest changes are not saved yet. Close the file once they are.", mut cmds)
+        return
+    }
+    a.with_visit { mut v =>
+        let at: u64 = 0
+        let left: Vec<u64> = []
+        for i in 0..v.tabs.len() { if v.tabs[i] == file { at = i } else { left.push(v.tabs[i]) } }
+        v.tabs = left
+        v.session.close(file)
+        let _ = v.panes.remove(file)
+        if v.shown == .Some(file) {
+            v.shown = .None
+            // The neighbour takes its place.
+            if !v.tabs.is_empty() { v.pick(v.tabs[std.num.min(at, v.tabs.len() - 1)], mut cmds) }
+        }
+    }
+}
+
 priv fn Visit.pick(mut v: Visit, file: u64, mut cmds: ui.Cmds<Msg>) {
+    if !v.tabs.contains(file) { v.tabs.push(file) }
     v.shown = .Some(file)
     v.session.open(file)
     if v.panes.contains(file) { cmds.focus(middle("code$file")) }

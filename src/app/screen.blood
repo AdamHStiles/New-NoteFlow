@@ -1,67 +1,86 @@
 /// How the app looks.
 namespace app
 
-priv struct Look { theme: ui.tokens.Theme, t: ui.Theme, accent: ui.Color, muted: ui.StyleId, strong: ui.StyleId, title: ui.StyleId, warn: ui.StyleId, plain: ui.StyleId }
+priv struct Look { p: Paper, plain: ui.StyleId, faded: ui.StyleId, small: ui.StyleId, strong: ui.StyleId, title: ui.StyleId, bad: ui.StyleId }
 
-priv const SIDE: f32 = 200.0
-priv const CHAT: f32 = 270.0
+priv const SIDE: f32 = 210.0
+priv const CHAT: f32 = 290.0
 /// More than fit on any screen.
 priv const MESSAGES: u64 = 80
 
 pub fn App.draw(a: App, mut v: ui.View<Msg>) {
-    let theme: ui.tokens.Theme = if a.light { .Light } else { .Dark }
-    let t = if a.light { ui.Theme.light() } else { ui.Theme.dark() }
+    let p = Paper.of(a.light)
+    let ink: fn(u8, f32, ui.Color) -> ui.Style = { face, size, color => ui.Style { color: .Some(color), font: ui.Font.sized(size, face) } }
     let look = Look {
-        theme,
-        accent: if a.light { ui.Color.srgb(30, 98, 200, 1.0) } else { ui.Color.srgb(44, 108, 204, 1.0) },
-        plain: v.style(ui.Style { color: .Some(t.text) }),
-        muted: v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) }),
-        strong: v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) }),
-        title: v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD) }),
-        warn: v.style(ui.Style { color: .Some(if a.light { ui.Color.srgb(170, 40, 30, 1.0) } else { ui.Color.srgb(255, 150, 130, 1.0) }) }),
-        t: t.clone(),
+        p: p.clone(), plain: v.style(ink(TEXT, 13.0, p.ink)), faded: v.style(ink(TEXT, 12.5, p.faded)), small: v.style(ink(TEXT, 11.5, p.faded)),
+        strong: v.style(ink(STRONG, 13.0, p.ink)), title: v.style(ink(STRONG, 26.0, p.ink)), bad: v.style(ink(TEXT, 12.5, p.bad)),
     }
-    let root = v.style(ui.Style { bg: .Some(t.bg), color: .Some(t.text) })
+    let root = v.style(ui.Style { bg: .Some(p.desk), color: .Some(p.ink), font: ui.Font.sized(13.0, TEXT) })
     v.col("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
         match a.visit {
             .Some(visit) if visit.inside => {
                 a.top_bar(visit, look, mut v)
                 v.row("room", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                     files(visit, look, mut v)
-                    ui.kit.divider_v(mut v, "d1", theme)
+                    rule(look, mut v, "d1", false)
                     v.col("middle", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                        if a.panel is .Some(p) { panel(p, look, mut v) } else { a.code_area(visit, look, mut v) }
+                        if a.panel is .Some(c) { panel(c, look, mut v) } else { a.code_area(visit, look, mut v) }
                     }
-                    ui.kit.divider_v(mut v, "d2", theme)
+                    rule(look, mut v, "d2", false)
                     a.chat(visit, look, mut v)
                 }
             },
             _ => a.first(look, mut v),
         }
         if !a.note.is_empty() {
-            let bar = v.style(ui.Style { bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border), pad: ui.Insets.xy(14.0, 8.0) })
+            rule(look, mut v, "above", true)
+            let bar = v.style(ui.Style { bg: .Some(p.chosen), pad: ui.Insets.xy(14.0, 8.0) })
             v.row("note", ui.Box { w: .Fill, style: bar }) { mut v =>
                 v.text("text", a.note, look.plain)
                 v.describe_live_polite()
             }
         }
+        if a.visit is .Some(visit) && visit.inside { a.status_bar(visit, look, mut v) }
     }
 }
 
-/// `main` is for the one thing most people want to do next.
-priv fn button(look: Look, mut v: ui.View<Msg>, key: str, label: str, main: bool, move msg: Msg) {
-    let style = v.style(button_style(look, main))
+/// A thin line between two areas.
+priv fn rule(look: Look, mut v: ui.View<Msg>, key: str, across: bool) {
+    let style = v.style(ui.Style { bg: .Some(look.p.line) })
+    let thin: ui.Sizing = .Fixed { pt: 1.0 }
+    v.col(key, ui.Box { w: if across { .Fill } else { thin }, h: if across { thin } else { .Fill }, style }) { _ => {} }
+}
+
+/// A filled circle.
+priv fn dot(mut v: ui.View<Msg>, key: str, size: f32, color: ui.Color) {
+    let style = v.style(ui.Style { bg: .Some(color), corners: .Circle })
+    v.col(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, style }) { _ => {} }
+}
+
+@derive(Copy)
+priv enum Weight {
+    /// The one thing most people want to do next.
+    Main
+    Plain
+    /// No outline, for bars.
+    Quiet
+}
+
+priv fn button(look: Look, mut v: ui.View<Msg>, key: str, label: str, weight: Weight, move msg: Msg) {
+    let style = v.style(button_style(look.p, weight))
     v.button_styled(key, label, style, move msg)
 }
 
-priv fn button_style(look: Look, main: bool) -> ui.Style {
+priv fn button_style(p: Paper, weight: Weight) -> ui.Style {
     let white = ui.Color.srgb(255, 255, 255, 1.0)
+    let (bg, border, color, hover) = match weight {
+        .Main => (p.button, p.button, white, p.button.mix_srgb(white, 0.14)),
+        .Plain => (p.sheet, p.line, p.ink, p.hover),
+        .Quiet => (p.desk, p.desk, p.faded, p.hover),
+    }
     ui.Style {
-        pad: ui.Insets.xy(10.0, 5.0), radius: 6.0, border_w: 1.0, font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
-        bg: .Some(if main { look.accent } else { look.t.surface }),
-        border: .Some(if main { look.accent } else { look.t.border }),
-        color: .Some(if main { white } else { look.t.text }),
-        hover_bg: .Some(if main { look.accent.mix_srgb(white, 0.12) } else { look.t.border }),
+        pad: ui.Insets.xy(10.0, 5.0), radius: 6.0, border_w: 1.0, font: ui.Font.sized(12.0, if weight is .Main { STRONG } else { TEXT }),
+        bg: .Some(bg), border: .Some(border), color: .Some(color), hover_bg: .Some(hover),
     }
 }
 
@@ -74,8 +93,8 @@ priv fn input(look: Look, mut v: ui.View<Msg>, key: str, label: str, value: str,
 priv fn box_style(look: Look, mut v: ui.View<Msg>, key: str, empty: bool) -> ui.StyleId {
     let id = v.scope_id().child(key)
     v.style(ui.Style {
-        pad: ui.Insets.xy(10.0, 6.0), radius: 6.0, focus_for: id, bg: .Some(look.t.bg),
-        color: .Some(if empty { look.t.subtle } else { look.t.text }), border_w: 1.0, border: .Some(look.t.border),
+        pad: ui.Insets.xy(10.0, 7.0), radius: 6.0, focus_for: id, bg: .Some(look.p.sheet), font: ui.Font.sized(13.0, TEXT), caret_ink: .Some(look.p.rust),
+        color: .Some(if empty { look.p.faint } else { look.p.ink }), border_w: 1.0, border: .Some(look.p.line),
     })
 }
 
@@ -83,48 +102,65 @@ priv fn box_style(look: Look, mut v: ui.View<Msg>, key: str, empty: bool) -> ui.
 
 priv fn App.first(a: App, look: Look, mut v: ui.View<Msg>) {
     let waiting = a.visit.is_some()
-    let card = v.style(ui.Style { bg: .Some(look.t.surface), border_w: 1.0, border: .Some(look.t.border), radius: 12.0, pad: ui.Insets.all(24.0) })
+    let card = v.style(ui.Style {
+        bg: .Some(look.p.sheet), border_w: 1.0, border: .Some(look.p.line), radius: 14.0, pad: ui.Insets.all(32.0), shadow_blur: 28.0, shadow_dy: 8.0, shadow_alpha: 0.08,
+    })
     let f = a.form
     v.col("first", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-        v.col("card", ui.Box { w: .Fixed { pt: 420.0 }, gap: 12.0, style: card }) { mut v =>
-            v.text("title", "NoteFlow", look.title)
-            v.row("mode", ui.Box { gap: 6.0 }) { mut v =>
-                button(look, mut v, "create", "Create a room", f.creating, Msg.Creating { on: true })
-                button(look, mut v, "join", "Join a room", !f.creating, Msg.Creating { on: false })
+        v.col("card", ui.Box { w: .Fixed { pt: 440.0 }, gap: 14.0, style: card }) { mut v =>
+            v.col("head", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                v.text("title", "Samepage", look.title)
+                v.text("line", "Write code together, as if at one desk.", look.faded)
+            }
+            let track = v.style(ui.Style { bg: .Some(look.p.desk), radius: 8.0, pad: ui.Insets.all(3.0) })
+            v.row("mode", ui.Box { w: .Fill, gap: 3.0, style: track }) { mut v =>
+                half(look, mut v, "create", "Create a room", f.creating, Msg.Creating { on: true })
+                half(look, mut v, "join", "Join a room", !f.creating, Msg.Creating { on: false })
             }
             if f.creating {
-                labelled(look, mut v, "room", "Room name") { mut v => input(look, mut v, "box", "Room name", f.room_name) { move text => Msg.RoomName { text } } }
-                labelled(look, mut v, "server", "Server") { mut v => input(look, mut v, "box", "Server", f.server) { move text => Msg.Server { text } } }
+                labelled(look, mut v, "room", "Room name") { mut v => input(look, mut v, "box", "Our project", f.room_name) { move text => Msg.RoomName { text } } }
+                labelled(look, mut v, "server", "Server") { mut v => input(look, mut v, "box", "wss://notes.example.com", f.server) { move text => Msg.Server { text } } }
             } else {
-                labelled(look, mut v, "link", "Room link") { mut v => input(look, mut v, "box", "Room link", f.link) { move text => Msg.Link { text } } }
+                labelled(look, mut v, "link", "Room link") { mut v => input(look, mut v, "box", "Paste the link you were sent", f.link) { move text => Msg.Link { text } } }
             }
-            labelled(look, mut v, "password", if f.creating { "Password for the room, at least 8 characters" } else { "Room password" }) { mut v =>
+            labelled(look, mut v, "password", "Room password") { mut v =>
                 let style = box_style(look, mut v, "box", f.password.field().value.is_empty())
-                v.text_field("box", "Password", f.password.field(), ui.FieldSpec { style }) { move change => Msg.Password { change } }
+                let hint = if f.creating { "At least 8 characters" } else { "From whoever invited you" }
+                v.text_field("box", hint, f.password.field(), ui.FieldSpec { style }) { move change => Msg.Password { change } }
             }
-            labelled(look, mut v, "name", "Your display name") { mut v => input(look, mut v, "box", "Your display name", f.name) { move text => Msg.Name { text } } }
+            labelled(look, mut v, "name", "Your name") { mut v => input(look, mut v, "box", "Shown to others in the room", f.name) { move text => Msg.Name { text } } }
             if !f.problem.is_empty() {
-                v.text("problem", f.problem, look.warn)
+                v.text("problem", f.problem, look.bad)
                 v.describe_live_polite()
             }
-            if waiting {
-                v.row("wait", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
-                    v.text("text", "Connecting...", look.muted)
+            v.row("go", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+                if waiting {
+                    v.text("text", "Connecting...", look.faded)
                     v.space()
-                    button(look, mut v, "cancel", "Cancel", false, .Leave)
+                    button(look, mut v, "cancel", "Cancel", .Plain, .Leave)
+                } else {
+                    v.space()
+                    let style = v.style(ui.Style { pad: ui.Insets.xy(18.0, 9.0), ..button_style(look.p, .Main) })
+                    v.button_styled("start", if f.creating { "Create room" } else { "Join room" }, style, .Start)
                 }
-            } else {
-                let style = v.style(ui.Style { pad: ui.Insets.xy(12.0, 10.0), ..button_style(look, true) })
-                v.button_box("start", if f.creating { "Create room" } else { "Join room" }, .Hug, .Hug, style, .Start)
             }
         }
         v.key(.Enter, ui.Mods {}, .Start)
     }
 }
 
+/// One side of the switch between creating and joining.
+priv fn half(look: Look, mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    let style = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 6.0), radius: 6.0, font: ui.Font.sized(12.5, if on { STRONG } else { TEXT }), text_align: .Some(.Center),
+        bg: .Some(if on { look.p.sheet } else { look.p.desk }), color: .Some(if on { look.p.ink } else { look.p.faded }), hover_bg: .Some(if on { look.p.sheet } else { look.p.hover }),
+    })
+    v.button_box(key, label, .Fill, .Hug, style, move msg)
+}
+
 priv fn labelled(look: Look, mut v: ui.View<Msg>, key: str, label: str, body: |mut ui.View<Msg>| -> ()) {
-    v.col(key, ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
-        v.text("label", label, look.muted)
+    v.col(key, ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+        v.text("label", label, look.small)
         body(mut v)
     }
 }
@@ -132,87 +168,193 @@ priv fn labelled(look: Look, mut v: ui.View<Msg>, key: str, label: str, body: |m
 // In a room.
 
 priv fn App.top_bar(a: App, visit: Visit, look: Look, mut v: ui.View<Msg>) {
-    let bar = v.style(ui.Style { bg: .Some(look.t.surface), pad: ui.Insets.xy(14.0, 8.0) })
-    let people = visit.session.people()
-    let status = match visit.session.status() {
-        .Online => if visit.session.is_saved() { "Online, all changes saved" } else { "Online, saving..." },
-        .Joining | .Offline { .. } => if visit.session.is_saved() { "Offline, reconnecting..." } else { "Offline, reconnecting. Your changes will be sent then." },
-        .Refused { .. } => "Offline",
-    }
-    let online = visit.session.status() is .Online
-    v.row("top", ui.Box { w: .Fill, gap: 12.0, align: .Center, style: bar }) { mut v =>
+    let bar = v.style(ui.Style { pad: ui.Insets.xy(14.0, 7.0) })
+    v.row("top", ui.Box { w: .Fill, gap: 8.0, align: .Center, style: bar }) { mut v =>
         v.text("name", visit.session.room_name().to_owned(), look.strong)
-        // While offline nobody can know who else is there.
-        if online { v.text("people", if people == 1 { "1 person here" } else { "$people people here" }, look.muted) }
-        v.text("status", status, if online { look.muted } else { look.warn })
-        v.describe_live_polite()
         v.space()
-        button(look, mut v, "copy", "Copy link", false, .CopyLink)
-        button(look, mut v, "light", if a.light { "Dark" } else { "Light" }, false, .Light)
-        button(look, mut v, "leave", "Leave", false, .Leave)
+        button(look, mut v, "leave", "Leave", .Quiet, .Leave)
+        button(look, mut v, "copy", "Copy invite link", .Main, .CopyLink)
     }
-    ui.kit.divider_h(mut v, "line", look.theme)
+    rule(look, mut v, "line", true)
+}
+
+priv fn heading(look: Look, mut v: ui.View<Msg>, text: str) {
+    let style = v.style(ui.Style { color: .Some(look.p.faded), font: ui.Font.sized(11.5, STRONG) })
+    v.text("title", text, style)
 }
 
 priv fn files(visit: Visit, look: Look, mut v: ui.View<Msg>) {
-    let side = v.style(ui.Style { pad: ui.Insets.all(10.0) })
-    let row = v.style(ui.Style { pad: ui.Insets.xy(8.0, 6.0), radius: 6.0, color: .Some(look.t.text), hover_bg: .Some(look.t.surface) })
-    let chosen = v.style(ui.Style { pad: ui.Insets.xy(8.0, 6.0), radius: 6.0, color: .Some(look.t.text), bg: .Some(look.t.border) })
-    v.col("files", ui.Box { w: .Fixed { pt: SIDE }, h: .Fill, gap: 8.0, style: side }) { mut v =>
-        v.row("head", ui.Box { w: .Fill, align: .Center }) { mut v =>
-            v.text("title", "Files", look.strong)
+    let side = v.style(ui.Style { pad: ui.Insets.xy(8.0, 8.0) })
+    let head = v.style(ui.Style { pad: ui.Insets { left: 8.0 } })
+    let row = ui.Style { pad: ui.Insets.xy(8.0, 6.0), radius: 6.0, bg: .Some(look.p.desk), color: .Some(look.p.ink), hover_bg: .Some(look.p.hover), font: ui.Font.sized(13.0, TEXT) }
+    let chosen = v.style(ui.Style { bg: .Some(look.p.chosen), ..row })
+    let other = v.style(row)
+    v.col("files", ui.Box { w: .Fixed { pt: SIDE }, h: .Fill, gap: 6.0, style: side }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, align: .Center, style: head }) { mut v =>
+            heading(look, mut v, "Files")
             v.space()
-            button(look, mut v, "add", "Add file", false, .AskFile)
+            button(look, mut v, "add", "+ Add", .Quiet, .AskFile)
         }
-        if visit.session.files().is_empty() { v.text("none", "No files yet. Add one to edit it together.", look.muted) }
-        v.scroll("list", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
+        if visit.session.files().is_empty() {
+            let hint = v.style(ui.Style { pad: ui.Insets.xy(8.0, 2.0), color: .Some(look.p.faded), font: ui.Font.sized(12.5, TEXT) })
+            v.text_box("none", "No files yet. Add one to edit it together.", .Fill, .Hug, hint)
+        }
+        v.scroll("list", ui.Box { w: .Fill, h: .Fill, gap: 1.0 }) { mut v =>
             for f in visit.session.files() {
-                v.button_box("file${f.id}", f.name, .Fill, .Hug, if visit.shown == .Some(f.id) { chosen } else { row }, Msg.Pick { file: f.id })
+                v.button_box("file${f.id}", f.name, .Fill, .Hug, if visit.shown == .Some(f.id) { chosen } else { other }, Msg.Pick { file: f.id })
             }
         }
     }
 }
 
 priv fn App.code_area(a: App, visit: Visit, look: Look, mut v: ui.View<Msg>) {
-    let hint = if visit.shown.is_none() { "Choose a file on the left." } else { "Loading..." }
-    if visit.shown is .Some(file) && visit.panes.get_view(file) is .Some(pane) {
-        let bar = v.style(ui.Style { pad: ui.Insets.xy(12.0, 6.0) })
+    if !visit.tabs.is_empty() {
+        let bar = v.style(ui.Style { clip_children: true })
         v.row("file", ui.Box { w: .Fill, align: .Center, style: bar }) { mut v =>
-            v.text("name", visit.file_name(file), look.strong)
+            for file in visit.tabs { tab(look, mut v, file, visit.file_name(file), visit.shown == .Some(file)) }
             v.space()
-            button(look, mut v, "save", "Save a copy", false, .AskSave)
+            button(look, mut v, "save", "Save a copy", .Quiet, .AskSave)
         }
-        let theme = if a.light { editor.Theme.light() } else { editor.Theme.dark() }
-        pane.draw(mut v, "code$file", visit.file_name(file), theme) { move msg => Msg.Code { file, msg } }
+        rule(look, mut v, "under", true)
+    }
+    if visit.shown is .Some(file) && visit.panes.get_view(file) is .Some(pane) {
+        pane.draw(mut v, "code$file", visit.file_name(file), code_theme(a.light)) { move msg => Msg.Code { file, msg } }
         return
     }
-    v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("hint", hint, look.muted) }
+    let sheet = v.style(ui.Style { bg: .Some(look.p.sheet) })
+    v.col("empty", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center, justify: .Center, style: sheet }) { mut v =>
+        if visit.shown.is_some() {
+            v.text("hint", "Loading...", look.faded)
+        } else {
+            v.text("hint", "Nothing open", look.strong)
+            v.text("how", "Choose a file on the left, or add one from this computer.", look.faded)
+        }
+    }
+}
+
+priv fn tab(look: Look, mut v: ui.View<Msg>, file: u64, name: str, shown: bool) {
+    let p = look.p
+    let under = if shown { p.sheet } else { p.desk }
+    let label = ui.Style {
+        pad: ui.Insets { left: 14.0, right: 4.0, top: 9.0, bottom: 9.0 }, bg: .Some(under), color: .Some(if shown { p.ink } else { p.faded }),
+        hover_color: .Some(p.ink), font: ui.Font.sized(12.5, TEXT),
+    }
+    let style = v.style(label)
+    let close = v.style(ui.Style { pad: ui.Insets.xy(6.0, 2.0), radius: 4.0, hover_bg: .Some(p.hover), ..label })
+    let around = v.style(ui.Style { bg: .Some(under), pad: ui.Insets { right: 6.0 } })
+    v.col("tab$file", ui.Box { w: .Hug }) { mut v =>
+        // The line on top marks the file on screen.
+        let mark = v.style(ui.Style { bg: .Some(if shown { p.rust } else { p.desk }) })
+        v.col("mark", ui.Box { w: .Fill, h: .Fixed { pt: 2.0 }, style: mark }) { _ => {} }
+        v.row("both", ui.Box { w: .Hug, align: .Center, style: around }) { mut v =>
+            v.button_styled("name", name, style, Msg.Pick { file })
+            v.button_styled("close", "\u{d7}", close, Msg.Shut { file })
+        }
+    }
+    rule(look, mut v, "after$file", false)
 }
 
 priv fn App.chat(a: App, visit: Visit, look: Look, mut v: ui.View<Msg>) {
-    let side = v.style(ui.Style { pad: ui.Insets.all(10.0) })
+    let side = v.style(ui.Style { pad: ui.Insets.all(12.0) })
     let clip = v.style(ui.Style { clip_children: true })
     let all = visit.session.messages()
     let end = all.len() - std.num.min(visit.back, all.len())
-    v.col("chat", ui.Box { w: .Fixed { pt: CHAT }, h: .Fill, gap: 8.0, style: side }) { mut v =>
-        v.text("title", "Chat", look.strong)
-        v.col("messages", ui.Box { w: .Fill, h: .Fill, gap: 10.0, justify: .End, style: clip }) { mut v =>
-            if all.is_empty() { v.text("none", "No messages yet.", look.muted) }
+    v.col("chat", ui.Box { w: .Fixed { pt: CHAT }, h: .Fill, gap: 10.0, style: side }) { mut v =>
+        heading(look, mut v, "Chat")
+        v.col("messages", ui.Box { w: .Fill, h: .Fill, gap: 14.0, justify: .End, style: clip }) { mut v =>
+            if all.is_empty() { v.text("none", "No messages yet. Say hello.", look.faded) }
             for i in end - std.num.min(end, MESSAGES)..end {
                 let m = all[i].clone()
-                v.col("m${m.id}", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
-                    v.text("who", "${m.sender}, ${clock(m.at_ms, a.zone)}", look.muted)
-                    v.text_box("text", m.text, .Fill, .Hug, look.plain)
+                v.row("m${m.id}", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                    badge(mut v, a.light, m.sender)
+                    v.col("said", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                        v.row("who", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                            v.text("name", m.sender, look.strong)
+                            v.text("at", clock(m.at_ms, a.zone), look.small)
+                        }
+                        v.text_box("text", m.text, .Fill, .Hug, look.plain)
+                    }
                 }
             }
         }
         v.on_input() { move e =>
             if e.kind is .Wheel { dy, .. } { .Send(Msg.OlderChat { by: if dy < 0.0 { 2 } else { -2 } }) } else { .Pass }
         }
-        if visit.back > 0 { button(look, mut v, "latest", "Back to the latest", false, .OlderChat { by: -1_000_000 }) }
-        input(look, mut v, "draft", "Message", visit.draft) { move text => Msg.Draft { text } }
+        if visit.back > 0 { button(look, mut v, "latest", "Back to the latest", .Plain, .OlderChat { by: -1_000_000 }) }
+        input(look, mut v, "draft", "Message everyone", visit.draft) { move text => Msg.Draft { text } }
         v.on_key(.Enter, ui.Mods {}, .Say)
-        button(look, mut v, "send", "Send", true, .Say)
+        v.row("send", ui.Box { w: .Fill, align: .Center }) { mut v =>
+            v.text("hint", "Enter to send", look.small)
+            v.space()
+            button(look, mut v, "say", "Send", .Main, .Say)
+        }
+    }
+}
+
+/// A circle with the first letter of a name, in a colour that stays the same for that name.
+priv fn badge(mut v: ui.View<Msg>, light: bool, name: str) {
+    let sum: u64 = 7
+    for i in 0..name.len() { sum = (sum * 31 + name.byte(i).to_u64()) % 1_000_003 }
+    let colors: [u32; 6] = [0xb4562f, 0x2b6e73, 0x56732a, 0x9a3a5c, 0x2f5d94, 0x8a5a14]
+    let first = if name.is_empty() { "" } else { name[0..std.text.decode_char(name, 0).len].clone() }
+    let circle = v.style(ui.Style { bg: .Some(rgb(colors[sum / 64 % 6])), corners: .Circle })
+    let letter = v.style(ui.Style { color: .Some(ui.Color.srgb(255, 255, 255, 1.0)), font: ui.Font.sized(11.5, STRONG) })
+    v.col("badge", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: circle }) { mut v => v.text("letter", first, letter) }
+}
+
+priv fn App.status_bar(a: App, visit: Visit, look: Look, mut v: ui.View<Msg>) {
+    let p = look.p
+    let online = visit.session.status() is .Online
+    let saved = visit.session.is_saved()
+    let status = if online { if saved { "All changes saved" } else { "Saving..." } } else if saved { "Offline, reconnecting..." } else { "Offline, reconnecting. Your changes will be sent then." }
+    let people = visit.session.people()
+    rule(look, mut v, "over", true)
+    let bar = v.style(ui.Style { pad: ui.Insets.xy(12.0, 3.0) })
+    v.row("status", ui.Box { w: .Fill, gap: 8.0, align: .Center, style: bar }) { mut v =>
+        dot(mut v, "dot", 7.0, if online { p.good } else { p.bad })
+        v.text("text", status, if online { look.small } else { look.bad })
+        v.describe_live_polite()
+        // While offline nobody can know who else is there.
+        if online { v.text("people", if people == 1 { "Only you are here" } else { "$people people here" }, look.small) }
+        v.space()
+        if visit.shown is .Some(file) && visit.panes.get_view(file) is .Some(pane) {
+            v.text("place", place(pane.editor), look.small)
+            v.text("kind", kind_of(visit.file_name(file)), look.small)
+        }
+        button(look, mut v, "light", if a.light { "Dark" } else { "Light" }, .Quiet, .Light)
+    }
+}
+
+/// Where the cursor is, counting from 1.
+fn place(e: editor.Editor) -> str {
+    let line = e.line_of(e.caret())
+    let (from, _) = e.line_range(line)
+    "Line ${line + 1}, column ${letters(e.text()[from..e.caret()]) + 1}"
+}
+
+/// What people call this kind of file.
+fn kind_of(file_name: str) -> str {
+    let end = std.text.ascii_lower_str(file_name)
+    let parts = end.split(".")
+    if parts.len() < 2 { return "Plain text" }
+    match parts[parts.len() - 1] {
+        "py" => "Python",
+        "js" | "mjs" | "jsx" => "JavaScript",
+        "ts" | "tsx" => "TypeScript",
+        "c" | "h" => "C",
+        "cpp" | "cc" | "hpp" => "C++",
+        "rs" => "Rust",
+        "go" => "Go",
+        "java" => "Java",
+        "rb" => "Ruby",
+        "sh" => "Shell",
+        "json" => "JSON",
+        "html" => "HTML",
+        "css" => "CSS",
+        "md" => "Markdown",
+        "blood" => "Blood",
+        "txt" => "Plain text",
+        other => std.text.ascii_upper_str(other),
     }
 }
 
@@ -227,24 +369,24 @@ priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
 
 // Choosing a file on this computer.
 
-priv fn panel(p: Panel, look: Look, mut v: ui.View<Msg>) {
-    let pad = v.style(ui.Style { pad: ui.Insets.all(16.0) })
-    let row = v.style(ui.Style { pad: ui.Insets.xy(8.0, 5.0), radius: 6.0, color: .Some(look.t.text), hover_bg: .Some(look.t.surface) })
-    v.col("panel", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: pad }) { mut v =>
-        v.text("title", if p.saving { "Save a copy on this computer" } else { "Share a file from this computer" }, look.strong)
-        input(look, mut v, "path", "Path", p.path) { move text => Msg.Path { text } }
+priv fn panel(c: Panel, look: Look, mut v: ui.View<Msg>) {
+    let pad = v.style(ui.Style { pad: ui.Insets.all(24.0), bg: .Some(look.p.sheet) })
+    let row = v.style(ui.Style { pad: ui.Insets.xy(10.0, 6.0), radius: 6.0, bg: .Some(look.p.sheet), color: .Some(look.p.ink), hover_bg: .Some(look.p.hover), font: ui.Font.sized(13.0, TEXT) })
+    v.col("panel", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: pad }) { mut v =>
+        v.text("title", if c.saving { "Save a copy on this computer" } else { "Share a file from this computer" }, look.strong)
+        input(look, mut v, "path", "Path", c.path) { move text => Msg.Path { text } }
         v.on_key(.Enter, ui.Mods {}, .UsePath)
-        if !p.problem.is_empty() {
-            v.text("problem", p.problem, look.warn)
+        if !c.problem.is_empty() {
+            v.text("problem", c.problem, look.bad)
             v.describe_live_polite()
         }
         v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
-            button(look, mut v, "use", if p.saving { "Save" } else { "Share" }, true, .UsePath)
-            button(look, mut v, "close", "Cancel", false, .ClosePanel)
+            button(look, mut v, "use", if c.saving { "Save" } else { "Share" }, .Main, .UsePath)
+            button(look, mut v, "close", "Cancel", .Plain, .ClosePanel)
         }
         v.scroll("entries", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            for i in 0..p.entries.len() {
-                let e = p.entries[i].clone()
+            for i in 0..c.entries.len() {
+                let e = c.entries[i].clone()
                 let folder = e.kind is .Dir
                 v.button_box("e$i", if folder { "${e.name}/" } else { e.name }, .Fill, .Hug, row, Msg.Entry { name: e.name, folder })
             }

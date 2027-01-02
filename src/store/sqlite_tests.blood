@@ -230,7 +230,7 @@ test "FILE-1 a 5 MB file is stored, edited, snapshotted and reloaded" {
 
 test "STORE-1 everything survives closing and reopening a database on the real disk" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let dir = std.r#test.TempDir.with_prefix("noteflow-store-")?
+        let dir = std.r#test.TempDir.with_prefix("samepage-store-")?
         defer dir.close()?
         let path = "${dir.path()}/sub/nf.db"
         let file: u64 = 0

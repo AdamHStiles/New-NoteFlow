@@ -52,7 +52,7 @@ fn Seat.settle(mut s: Seat, line: client.Line) needs { std.sys.Net, std.sys.Cloc
 
 fn Seat.paint(mut s: Seat) { let _ = s.scene.step_with(s.w, mut s.shell, ui.OutlineText {}) { w, mut v => w.a.draw(mut v) } }
 
-/// The thing at a path such as "first/card/start".
+/// The thing at a path such as "first/card/go/start".
 fn at(path: str) -> ui.Id {
     let id = ui.key("root")
     for part in path.split("/") { id = id.child(part) }
@@ -86,6 +86,8 @@ fn Seat.shown(s: Seat) -> str {
     let .Some(p) = v.panes.get_view(v.shown ?? 0) else { return "" }
     p.editor.text().to_owned()
 }
+
+fn Seat.tabs(s: Seat) -> u64 { if s.w.a.visit is .Some(v) { v.tabs.len() } else { 0 } }
 
 fn Seat.inside(s: Seat) -> bool { if s.w.a.visit is .Some(v) { v.inside } else { false } }
 
@@ -185,7 +187,7 @@ fn Table.arrive(mut t: Table, l1: client.Line, l2: client.Line) -> bool needs { 
     t.ann.types("password", l1)
     let _ = t.ann.click("first/card/name/box", l1)
     t.ann.types("ann", l1)
-    if !t.ann.click("first/card/start", l1) { return false }
+    if !t.ann.click("first/card/go/start", l1) { return false }
     if !t.wait(l1, l2, { t => t.ann.inside() }) { return false }
     if !t.ann.click("top/copy", l1) { return false }
     let _ = t.bob.click("first/card/mode/join", l2)
@@ -296,9 +298,19 @@ fn everything(mut t: Table, l1: client.Line, l2: client.Line, home: str) -> bool
     if !step("binary", t.ann.has("room/middle/panel/problem") && t.ann.file_names() == "hello.py") { return false }
     t.ann.key(.Escape, ui.Mods {}, l1)
     if !step("escape", !t.ann.has("room/middle/panel") && t.ann.has(code)) { return false }
+    // Tabs close, the neighbour takes over, and a closed file opens again as it was.
+    let _ = t.ann.click("room/files/head/add", l1)
+    t.ann.types("oth", l1)
+    t.ann.key(.Enter, ui.Mods {}, l1)
+    if !step("second tab", t.wait(l1, l2, { t => t.ann.shown() == "x" && t.ann.tabs() == 2 })) { return false }
+    let second = if t.ann.visit() is .Some(v) { v.shown ?? 0 } else { 0 }
+    if !t.ann.click("room/middle/file/tab$second/both/close", l1) { return false }
+    if !step("neighbour", t.ann.tabs() == 1 && t.ann.shown() == t.bob.shown() && t.ann.has(code)) { return false }
+    if !t.ann.click("room/files/list/file$second", l1) { return false }
+    if !step("opens again", t.wait(l1, l2, { t => t.ann.shown() == "x" && t.ann.tabs() == 2 })) { return false }
     // ROOM-5: leaving shows.
     if !t.bob.click("top/leave", l2) { return false }
-    if !step("leave", t.wait(l1, l2, { t => t.ann.people() == 1 && !t.bob.inside() && t.bob.has("first/card/start") })) { return false }
+    if !step("leave", t.wait(l1, l2, { t => t.ann.people() == 1 && !t.bob.inside() && t.bob.has("first/card/go/start") })) { return false }
     // The password does not stay behind.
     step("forgets", t.bob.w.a.form.password.expose().is_empty())
 }
@@ -376,22 +388,30 @@ test "the form says what is wrong before anything is sent" {
         defer line.close()
         let s = seat("/tmp")
         s.paint()
-        let _ = s.click("first/card/start", line)
+        let _ = s.click("first/card/go/start", line)
         assert s.w.a.form.problem.starts_with("Give the room a name")
         s.w.a.form.room_name = "Team"
-        let _ = s.click("first/card/start", line)
+        let _ = s.click("first/card/go/start", line)
         assert s.w.a.form.problem.starts_with("Pick a display name")
         s.w.a.form.name = "ann"
-        let _ = s.click("first/card/start", line)
+        let _ = s.click("first/card/go/start", line)
         assert s.w.a.form.problem.starts_with("The password")
         // Passwords and text must not cross a network unprotected.
         s.w.a.form.server = "ws://example.com"
-        let _ = s.click("first/card/start", line)
+        let _ = s.click("first/card/go/start", line)
         assert s.w.a.form.problem.starts_with("The server address")
         let _ = s.click("first/card/mode/join", line)
         assert s.w.a.form.problem.is_empty()
-        let _ = s.click("first/card/start", line)
+        let _ = s.click("first/card/go/start", line)
         assert s.w.a.form.problem.starts_with("That is not a room link")
         assert s.w.a.visit.is_none()
     }
+}
+
+test "the status bar counts characters from 1 and knows files by their ending" {
+    let e = editor.Editor.new("one\nh\u{e9}llo", editor.Options {})
+    assert place(e) == "Line 1, column 1"
+    let _ = e.run(.PlaceCaret { at: 7, select: false })
+    assert place(e) == "Line 2, column 3"
+    assert kind_of("Main.PY") == "Python" && kind_of("notes") == "Plain text" && kind_of("a.tar.zig") == "ZIG"
 }

@@ -140,6 +140,6 @@ pub fn main() -> u8 {
             }
             text = read.replace("\r\n", "\n")
         }
-        editor.run("editor example: $name", 900.0, 600.0, new_state(move text, move name), draw, { mut s, move m, mut c, mut k => on(mut s, move m, mut c, mut k) }, { _, _ => {} })
+        editor.run("editor example: $name", 900.0, 600.0, [], new_state(move text, move name), draw, { mut s, move m, mut c, mut k => on(mut s, move m, mut c, mut k) }, { _, _ => {} })
     }
 }

@@ -1,13 +1,13 @@
 # Goes in /etc/systemd/system/
 [Unit]
-Description=NoteFlow server
+Description=Samepage server
 After=network.target
 
 [Service]
-ExecStart=/usr/local/bin/noteflow-server --listen 127.0.0.1:8080 --behind-proxy --db /var/lib/noteflow/noteflow.db
+ExecStart=/usr/local/bin/samepage-server --listen 127.0.0.1:8080 --behind-proxy --db /var/lib/samepage/samepage.db
 Restart=on-failure
 DynamicUser=yes
-StateDirectory=noteflow
+StateDirectory=samepage
 StateDirectoryMode=0700
 NoNewPrivileges=yes
 ProtectSystem=strict

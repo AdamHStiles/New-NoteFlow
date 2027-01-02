@@ -30,7 +30,7 @@ fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut clip: editor.Clip
 pub fn main() -> u8 {
     provide { ui.WindowHost } {
         let state = State { pane: editor.Pane.new(editor.Editor.new("fn main() {}\n", editor.Options { file_name: "a.rs" })) }
-        editor.run("Editor", 900.0, 600.0, state, draw, { mut s, move m, mut c, mut k => on(mut s, move m, mut c, mut k) }, { _, _ => {} })
+        editor.run("Editor", 900.0, 600.0, [], state, draw, { mut s, move m, mut c, mut k => on(mut s, move m, mut c, mut k) }, { _, _ => {} })
     }
 }
 ```
@@ -51,7 +51,7 @@ as in `example/package.blood`.
 | `pane.reveal()` | Scrolls to the cursor. Call it after moving the cursor yourself, for example after undo |
 | `pane.top_line()`, `left_column()`, `focused()` | |
 | `Theme.dark()`, `Theme.light()` | Plain structs; change any field |
-| `editor.run(title, w, h, state, draw, on, watch)` | `ui.app.run` that also hands `on` the clipboard, with `watch` for `sh.fd` and timers |
+| `editor.run(title, w, h, fonts, state, draw, on, watch)` | `ui.app.run` that also loads fonts and hands `on` the clipboard, with `watch` for `sh.fd` and timers |
 | `Clipboard.new(window)` | For your own loop: pass `runner.window_handle(id)`. With 0, text stays in the value |
 
 Call `pane.apply` rather than `pane.editor.apply`, or the view may jump.

@@ -104,7 +104,7 @@ fn second_visit(port: u16, room: str) -> bool
 
 test "STORE-1 EDIT-5 ROOM-3 two people over real sockets, before and after a restart" {
     provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, tls.Disabled, socket.PeerLookup, crypto.awslc.Sys, crypto.awslc.Live } {
-        let dir = std.r#test.TempDir.with_prefix("noteflow-server-")?
+        let dir = std.r#test.TempDir.with_prefix("samepage-server-")?
         defer dir.close_quiet()
         let path = std.path.join(dir.path(), "nf.db")
         let room = ""

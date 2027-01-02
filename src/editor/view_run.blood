@@ -1,12 +1,17 @@
 /// A one-window loop like `ui.app.run`, which also gives `on` the window's clipboard.
 namespace editor
 
+/// A font to load: `spec` is a font file's path or an installed family's name. `face` is the number
+/// to use it by, `ui.FACE_USER` or above.
+pub struct Font { pub face: u8, pub spec: str }
+
 /// `watch` declares what else wakes the window, such as `sh.fd(socket, msg)`. Returns 0, or 2
 /// when the window could not open.
 pub fn run<S, Msg: std.Clone + std.Storable>(
     title: str,
     w: f32,
     h: f32,
+    fonts: [Font],
     move state: S,
     draw: |S, mut ui.View<Msg>| -> (),
     on: |mut S, move Msg, mut ui.Cmds<Msg>, mut Clipboard| -> (),
@@ -14,6 +19,7 @@ pub fn run<S, Msg: std.Clone + std.Storable>(
 ) -> u8 from {} needs { ui.WindowHost } {
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
+    for f in fonts { r.font(f.face, f.spec) }
     let s = move state
     let opened = false
     let clean = true

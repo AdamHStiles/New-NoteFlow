@@ -1,4 +1,4 @@
-/// The NoteFlow app: `noteflow`.
+/// The Samepage app: `samepage`.
 namespace app
 
 pub fn main() -> u8 {
@@ -9,7 +9,7 @@ pub fn main() -> u8 {
             open(line)
         } catch {
             std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("NoteFlow cannot use the network on this computer.")
+                std.sys.Stdio.eprintln("Samepage cannot use the network on this computer.")
                 1
             },
         }
@@ -23,7 +23,7 @@ priv fn open(line: client.Line) -> u8
     let code: u8 = 0
     scope {
         let worker = fork { line.work() }
-        code = editor.run("NoteFlow", 1100.0, 700.0, App.new(home, zone), { a, mut v => a.draw(mut v) }, { mut a, move m, mut cmds, mut clip => a.update(move m, line, mut clip, mut cmds) }) { a, mut sh =>
+        code = editor.run("Samepage", 1180.0, 740.0, fonts(), App.new(home, zone), { a, mut v => a.draw(mut v) }, { mut a, move m, mut cmds, mut clip => a.update(move m, line, mut clip, mut cmds) }) { a, mut sh =>
             sh.fd(line.bell(), .Network)
             if a.is_waiting() { sh.every("tick", std.time.millis(250), .Tick) }
             sh.on_close(.Close)
@@ -32,4 +32,34 @@ priv fn open(line: client.Line) -> u8
         worker.join()
     }
     code
+}
+
+/// The fonts that come with the app, or the system's where they are missing.
+priv fn fonts() -> Vec<editor.Font> needs { std.sys.Env, std.sys.Fs } {
+    let here = own_folder()
+    let out: Vec<editor.Font> = []
+    for (face, file, otherwise) in [(TEXT, "Inter-Regular.ttf", "sans-serif"), (STRONG, "Inter-SemiBold.ttf", "sans-serif"), (CODE, "JetBrainsMono-Regular.ttf", "monospace")] {
+        let spec = otherwise.clone()
+        // Beside the program in a download, and in the repository during development.
+        for folder in ["fonts", "../assets/fonts"] {
+            let path = "$here/$folder/$file"
+            if std.sys.Fs.exists(path) ?? false {
+                spec = path
+                break
+            }
+        }
+        out.push(editor.Font { face, spec })
+    }
+    out
+}
+
+/// Where the program is, going by the name it was started with.
+priv fn own_folder() -> str needs { std.sys.Env, std.sys.Fs } {
+    let name: Option<str> = try { (std.os.argv0_bytes() ?? fail std.NotFound {}).to_str()? }
+    let started = name ?? "."
+    if started.contains("/") { return std.path.parent(started) ?? "." }
+    for folder in (std.sys.Env.var("PATH") ?? "").split(":") {
+        if std.sys.Fs.exists("$folder/$started") ?? false { return folder.clone() }
+    }
+    "."
 }
