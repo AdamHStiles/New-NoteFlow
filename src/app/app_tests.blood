@@ -87,6 +87,22 @@ fn Seat.shown(s: Seat) -> str {
     p.editor.text().to_owned()
 }
 
+/// The others' cursors in the file on screen, as "name at-anchor".
+fn Seat.others(s: Seat) -> str {
+    let .Some(v) = s.w.a.visit else { return "" }
+    let out: Vec<str> = []
+    for p in v.session.peers(v.shown ?? 0) { out.push("${p.name} ${p.spot.at}-${p.spot.anchor}") }
+    std.text.join(out, ", ")
+}
+
+/// The names on show at those cursors.
+fn Seat.named(s: Seat) -> str {
+    let .Some(v) = s.w.a.visit else { return "" }
+    let out = ""
+    for g in s.w.a.guests(v, v.shown ?? 0) { out.push(g.name) }
+    out
+}
+
 fn Seat.tabs(s: Seat) -> u64 { if s.w.a.visit is .Some(v) { v.tabs.len() } else { 0 } }
 
 fn Seat.inside(s: Seat) -> bool { if s.w.a.visit is .Some(v) { v.inside } else { false } }
@@ -132,8 +148,8 @@ fn Table.wait(mut t: Table, l1: client.Line, l2: client.Line, done: Table -> boo
             for e in ready { if e.token.raw == 1 { t.ann.send(.Network, l1) } else { t.bob.send(.Network, l2) } }
             if std.sys.Clock.now() - ticked < SECOND / 4 { continue }
             ticked = std.sys.Clock.now()
-            if t.ann.w.a.is_waiting() { t.ann.send(.Tick, l1) }
-            if t.bob.w.a.is_waiting() { t.bob.send(.Tick, l2) }
+            if t.ann.w.a.is_waiting() || t.ann.w.a.wake.is_some() { t.ann.send(.Tick, l1) }
+            if t.bob.w.a.is_waiting() || t.bob.w.a.wake.is_some() { t.bob.send(.Tick, l2) }
         }
         done(t)
     }
@@ -274,6 +290,13 @@ fn everything(mut t: Table, l1: client.Line, l2: client.Line, home: str) -> bool
     t.ann.types("ann was here", l1)
     t.bob.types("bob ", l2)
     if !step("type", t.wait(l1, l2, { t => t.ann.shown() == "bob one\ntwo\nann was here" && t.bob.shown() == t.ann.shown() })) { return false }
+    // SEEN-1: typing showed each where the other is, and so does moving about without typing.
+    if !step("seen typing", t.wait(l1, l2, { t => t.ann.others() == "bob 4-4" && t.bob.others() == "ann 24-24" })) { return false }
+    t.bob.key(.Right, ui.Mods { shift: true }, l2)
+    t.bob.key(.Right, ui.Mods { shift: true }, l2)
+    if !step("seen selecting", t.wait(l1, l2, { t => t.ann.others() == "bob 6-4" })) { return false }
+    if !step("name shows", t.ann.named() == "bob") { return false }
+    if !step("name fades", t.wait(l1, l2, { t => t.ann.named().is_empty() && t.ann.others() == "bob 6-4" })) { return false }
     // EDIT-6: undo takes back one's own typing only.
     t.ann.key(.Char { ch: 'z' }, ui.Mods { cmd: true }, l1)
     if !step("undo", t.wait(l1, l2, { t => t.bob.shown() == "bob one\ntwo\n" && t.ann.shown() == t.bob.shown() })) { return false }
@@ -303,6 +326,7 @@ fn everything(mut t: Table, l1: client.Line, l2: client.Line, home: str) -> bool
     t.ann.types("oth", l1)
     t.ann.key(.Enter, ui.Mods {}, l1)
     if !step("second tab", t.wait(l1, l2, { t => t.ann.shown() == "x" && t.ann.tabs() == 2 })) { return false }
+    if !step("looks elsewhere", t.wait(l1, l2, { t => t.bob.others().is_empty() })) { return false }
     let second = if t.ann.visit() is .Some(v) { v.shown ?? 0 } else { 0 }
     if !t.ann.click("room/middle/file/tab$second/both/close", l1) { return false }
     if !step("neighbour", t.ann.tabs() == 1 && t.ann.shown() == t.bob.shown() && t.ann.has(code)) { return false }

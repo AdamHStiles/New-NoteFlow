@@ -18,6 +18,8 @@ Every requirement gets at least one test whose name starts with its ID, so `bloo
 | EDIT-5 | Someone who joins late gets the current text, including every accepted edit | New: old joiners got the original upload |
 | EDIT-6 | Undo reverts only your own edits | New |
 | EDIT-7 | Your cursor stays with its surrounding text when others edit | New |
+| SEEN-1 | You see the cursor and selection of everyone viewing the same file, with their name while they move. It goes when they leave, look at another file or lose the connection | New |
+| SEEN-2 | Those cursors stay with their surrounding text when anyone edits | New |
 
 ### Connection and storage
 
@@ -132,6 +134,12 @@ Choices made here: uploading a file name that already exists in the room is refu
 - **Fonts:** JetBrains Mono for code and Inter for the rest, from `assets/fonts/`. They ship with the app, which uses the system's fonts if they are missing.
 - **Typing after the redesign:** 26 ms in the 4.7 MB code file and still 116 ms at the end of the single long line. The README has all measurements.
 
+**7. Other people's cursors. Done.** SEEN-1 and SEEN-2 pass in `core`, `server`, `client` and `app`.
+- An edit puts its author's cursor at its end, so typing needs no extra messages. Moving without typing sends `Point`, at most 20 times a second and only once all typing is confirmed, when the server knows the text it refers to.
+- The server keeps each viewer's cursor in step with the file, so someone who opens it is told where everyone is. Cursors are never stored.
+- If two people change the same place at the same moment, a cursor there can show slightly off until its owner moves or types again. The text is never affected.
+- This made the protocol version 2: older apps and servers refuse each other with a clear message.
+
 Known limits: Chinese, Japanese and emoji show as boxes without the fonts for them, and screen readers have not been tried.
 
 ## Decisions
@@ -143,6 +151,5 @@ Known limits: Chinese, Japanese and emoji show as boxes without the fonts for th
 
 Still open, with the default we'll use unless you change it:
 
-- **Other people's cursors:** not built yet.
 - **Highlighting:** Blood's `syntax` package does not list HTML, CSS, XML, Markdown, Ruby, Lua or Java, which the old app handled. Plain text for those at first.
 - **Typing with an input method** (Japanese, Chinese and so on): after the first version. Pasting such text still has to work.

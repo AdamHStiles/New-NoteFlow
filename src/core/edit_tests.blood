@@ -231,3 +231,24 @@ test "planted merge bugs are caught" {
         caught("text typed in a deleted range is lost", loses_text_in_deleted_range),
     ])
 }
+
+priv fn carried(e: Edit, at: u64, anchor: u64) -> (u64, u64) {
+    let s = e.carry(Spot { at, anchor })
+    (s.at, s.anchor)
+}
+
+test "SEEN-2 cursors and selections keep their place in the text around them" {
+    // "0123456789", with "ab" put in at 3 and 6..8 taken out.
+    let e = Edit.new(10, [Splice { at: 3, delete: 0, insert: "ab" }, Splice { at: 6, delete: 2, insert: "" }])?
+    assert carried(e, 2, 2) == (2, 2) && carried(e, 3, 3) == (3, 3) && carried(e, 4, 4) == (6, 6)
+    assert carried(e, 7, 7) == (8, 8) && carried(e, 8, 8) == (8, 8) && carried(e, 10, 10) == (10, 10)
+    // What is typed at either end of a selection stays out of it, whichever way it was made.
+    assert carried(e, 3, 5) == (5, 7) && carried(e, 5, 3) == (7, 5) && carried(e, 1, 3) == (1, 3)
+    assert carried(e, 6, 8) == (8, 8)
+    // Replaced from under a cursor, and a number from a stranger.
+    let r = Edit.new(10, [Splice { at: 2, delete: 4, insert: "x" }])?
+    assert carried(r, 4, 4) == (2, 2) && carried(r, 3, 5) == (2, 2) && carried(r, 6, 6) == (3, 3)
+    assert carried(r, std.u64.MAX, 0) == (7, 0)
+    assert e.end() == .Some(Spot { at: 8, anchor: 8 }) && r.end() == .Some(Spot { at: 3, anchor: 3 })
+    assert Edit.unchanged(4).end() == .None
+}

@@ -76,6 +76,8 @@ pub fn Editor.new(text: str, move options: Options) -> Editor {
 
 pub fn Editor.text(e: Editor) -> view str from { e } { e.text }
 pub fn Editor.caret(e: Editor) -> u64 { e.caret }
+/// The other end of the selection. The same as `caret` when nothing is selected.
+pub fn Editor.anchor(e: Editor) -> u64 { e.anchor }
 
 /// From and to, equal when nothing is selected.
 pub fn Editor.selection(e: Editor) -> (u64, u64) { (std.num.min(e.anchor, e.caret), std.num.max(e.anchor, e.caret)) }

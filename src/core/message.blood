@@ -1,7 +1,7 @@
 /// Everything the client and server say to each other, one JSON text message at a time.
 namespace core
 
-pub const PROTOCOL: u32 = 1
+pub const PROTOCOL: u32 = 2
 
 /// Largest file, in bytes of UTF-8.
 pub const MAX_FILE: u64 = 5_000_000
@@ -20,6 +20,9 @@ pub enum Request {
     ResumeFile { file: u64, client: u64, rev: u64 }
     CloseFile { file: u64 }
     Submit { file: u64, edit: Submission }
+    /// Where this person's cursor is in the text at `rev`, or `.None` once they look at another
+    /// file. Not needed after an edit, which puts its author's cursor at its end.
+    Point { file: u64, rev: u64, spot: Option<Spot> }
 }
 
 @derive(Eq, Show, std.Json)
@@ -34,9 +37,16 @@ pub enum Notice {
     FileOpened { file: u64, client: u64, rev: u64, text: str }
     /// Answers `ResumeFile`. Every edit after the client's `rev` follows as `Edited`.
     FileResumed { file: u64 }
-    Edited { file: u64, edit: Accepted }
+    /// `by` is the number `Pointed` gives its author, or 0 when catching up.
+    Edited { file: u64, edit: Accepted, by: u64 }
+    /// Where someone else's cursor is, in the text after every edit sent before this.
+    Pointed { file: u64, person: u64, name: str, spot: Option<Spot> }
     Refused { why: Refusal }
 }
+
+/// A cursor. Between `at` and `anchor` is what it selects.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Spot { pub at: u64, pub anchor: u64 }
 
 @derive(Eq, Show, std.Json)
 pub struct FileInfo { pub id: u64, pub name: str }

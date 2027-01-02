@@ -41,6 +41,15 @@ fn Paper.of(light: bool) -> Paper {
     }
 }
 
+/// A person's colour, the same everywhere. `name` decides it.
+fn person_color(light: bool, name: str) -> ui.Color {
+    let sum: u64 = 7
+    for i in 0..name.len() { sum = (sum * 31 + name.byte(i).to_u64()) % 1_000_003 }
+    let on_light: [u32; 6] = [0xb4562f, 0x2b6e73, 0x56732a, 0x9a3a5c, 0x2f5d94, 0x8a5a14]
+    let on_dark: [u32; 6] = [0xc9673d, 0x3a8d93, 0x6f9238, 0xc05a80, 0x4a7fc0, 0xad7522]
+    rgb(if light { on_light[sum / 64 % 6] } else { on_dark[sum / 64 % 6] })
+}
+
 fn code_theme(light: bool) -> editor.Theme {
     let p = Paper.of(light)
     if light {
@@ -48,14 +57,14 @@ fn code_theme(light: bool) -> editor.Theme {
             background: p.sheet, current_line: rgb(0xf6f1e7), selection: rgb(0xf0d8c4), caret: p.rust, line_number: rgb(0xb0a594), current_number: p.ink,
             track: p.sheet, thumb: rgb(0xdcd3c2), text: p.ink, keyword: rgb(0x9a3a5c), string: rgb(0x56732a), comment: rgb(0x857a6a), number: rgb(0xa35a10),
             type_name: rgb(0x2b6e73), function: rgb(0x2f5d94), constant: rgb(0xb4462a), punctuation: rgb(0x74695b), addition: rgb(0x4f7a2e), deletion: p.bad,
-            font_size: 13.5, line_height: 1.55, face: CODE,
+            font_size: 13.5, line_height: 1.55, face: CODE, flag_face: STRONG,
         }
     } else {
         editor.Theme {
             background: p.sheet, current_line: rgb(0x2b2722), selection: rgb(0x5a3d2c), caret: p.rust, line_number: rgb(0x6b6358), current_number: p.ink,
             track: p.sheet, thumb: rgb(0x49423a), text: p.ink, keyword: rgb(0xe491a6), string: rgb(0xb7c67c), comment: rgb(0x8f8575), number: rgb(0xe5ad60),
             type_name: rgb(0x85c4ba), function: rgb(0x95b9e0), constant: rgb(0xec9066), punctuation: rgb(0xaca293), addition: p.good, deletion: p.bad,
-            font_size: 13.5, line_height: 1.55, face: CODE,
+            font_size: 13.5, line_height: 1.55, face: CODE, flag_face: STRONG,
         }
     }
 }

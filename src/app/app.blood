@@ -86,16 +86,22 @@ pub struct App {
     priv turn: u64
     /// Quit by then, saved or not.
     priv closing: Option<u64>
+    /// The time when something last happened.
+    now: u64
+    /// When a `Tick` that was asked for comes.
+    wake: Option<u64>
 }
 
 priv const SECOND: u64 = 1_000_000_000
 /// Someone not in a room yet is told about a longer wait than this.
 priv const PATIENCE: u64 = 5 * SECOND
+/// How long a name stays at someone's cursor after it moved.
+const NAMES_SHOW: u64 = 3 * SECOND
 priv const ANY_ROOM: str = "00000000000000000000000000"
 const MAX_ENTRIES: u64 = 200
 
 pub fn App.new(home: str, zone: i64) -> App {
-    App { form: Form {}, visit: .None, panel: .None, note: "", notes: 0, light: true, home: home.clone(), zone, turn: 0, closing: .None }
+    App { form: Form {}, visit: .None, panel: .None, note: "", notes: 0, light: true, home: home.clone(), zone, turn: 0, closing: .None, now: 0, wake: .None }
 }
 
 /// Whether time has to pass for the next thing to happen.
@@ -212,9 +218,10 @@ priv fn App.leave(mut a: App, line: client.Line) {
 // The network.
 
 priv fn App.sync(mut a: App, line: client.Line, mut cmds: ui.Cmds<Msg>) needs { std.sys.Net, std.sys.Clock } {
+    a.now = std.sys.Clock.now()
     let events = line.take(a.turn)
     let .Some(v) = a.visit.take() else { return }
-    let now = std.sys.Clock.now()
+    let now = a.now
     for e in events {
         match e {
             .Open => v.session.connected(),
@@ -222,7 +229,6 @@ priv fn App.sync(mut a: App, line: client.Line, mut cmds: ui.Cmds<Msg>) needs { 
             .Lost => v.session.lost(now),
         }
     }
-    v.session.tick(now)
     for f in v.session.files() {
         if f.name == v.awaited {
             v.awaited = ""
@@ -230,6 +236,27 @@ priv fn App.sync(mut a: App, line: client.Line, mut cmds: ui.Cmds<Msg>) needs { 
             break
         }
     }
+    for n in v.session.take_news() {
+        match n {
+            .FileReady { file } => {
+                let first = !v.panes.contains(file)
+                v.show_file(file)
+                if first && v.shown == .Some(file) && a.panel.is_none() { cmds.focus(middle("code$file")) }
+            },
+            .Edited { file, edit } => v.show_edit(file, edit),
+            .EditsLost { .. } => a.say_note("Some of your latest typing did not fit with other people's changes and was lost.", mut cmds),
+            .Problem { why } => {
+                // Or a file someone else shared under the same name would open.
+                v.awaited = ""
+                a.say_note(explain(why), mut cmds)
+            },
+        }
+    }
+    // After the news, so that our text on screen is the session's.
+    let spot = core.Spot { at: 0, anchor: 0 }
+    if v.panes.get_view(v.shown ?? 0) is .Some(p) { spot = core.Spot { at: p.editor.caret(), anchor: p.editor.anchor() } }
+    v.session.point(v.shown, spot)
+    v.session.tick(now)
     // Last of all that asks for work, as nothing may happen for a long time after this.
     loop {
         let work = v.session.take_work()
@@ -247,22 +274,6 @@ priv fn App.sync(mut a: App, line: client.Line, mut cmds: ui.Cmds<Msg>) needs { 
                     v.session.lost(now)
                 },
             }
-        }
-    }
-    for n in v.session.take_news() {
-        match n {
-            .FileReady { file } => {
-                let first = !v.panes.contains(file)
-                v.show_file(file)
-                if first && v.shown == .Some(file) && a.panel.is_none() { cmds.focus(middle("code$file")) }
-            },
-            .Edited { file, edit } => v.show_edit(file, edit),
-            .EditsLost { .. } => a.say_note("Some of your latest typing did not fit with other people's changes and was lost.", mut cmds),
-            .Problem { why } => {
-                // Or a file someone else shared under the same name would open.
-                v.awaited = ""
-                a.say_note(explain(why), mut cmds)
-            },
         }
     }
     match v.session.status() {
@@ -287,7 +298,23 @@ priv fn App.sync(mut a: App, line: client.Line, mut cmds: ui.Cmds<Msg>) needs { 
             return
         },
     }
+    a.wake_for(v, mut cmds)
     a.visit = .Some(move v)
+}
+
+/// Asks for a `Tick` when there is something to do though nothing happens: telling others where
+/// our cursor is, or taking a name off theirs.
+priv fn App.wake_for(mut a: App, v: Visit, mut cmds: ui.Cmds<Msg>) {
+    let next = v.session.points_at()
+    for p in v.session.peers(v.shown ?? 0) {
+        let fades = p.moved + NAMES_SHOW
+        if fades > a.now && fades < (next ?? std.u64.MAX) { next = .Some(fades) }
+    }
+    let .Some(at) = next else { return }
+    if a.wake is .Some(w) && w > a.now && w <= at { return }
+    a.wake = .Some(at)
+    // A little late rather than early, when it would do nothing.
+    cmds.after(std.time.nanos(at - std.num.min(at, a.now) + SECOND / 500), .Tick)
 }
 
 fn explain(why: core.Refusal) -> str {

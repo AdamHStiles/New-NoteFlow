@@ -10,7 +10,7 @@ enum Msg { Editor(editor.Msg) }
 struct State { pane: editor.Pane }
 
 fn draw(s: State, mut v: ui.View<Msg>) {
-    s.pane.draw(mut v, "code", "Code editor", editor.Theme.dark()) { move m => Msg.Editor(m) }
+    s.pane.draw(mut v, "code", "Code editor", editor.Theme.dark(), []) { move m => Msg.Editor(m) }
 }
 
 fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut clip: editor.Clipboard) needs { ui.WindowHost } {
@@ -45,7 +45,7 @@ as in `example/package.blood`.
 | | |
 |---|---|
 | `Pane.new(editor)` | An `Editor` with its scroll position. Keep one per editor shown; `pane.editor` is the `Editor` |
-| `pane.draw(mut v, key, label, theme, wrap)` | Fills the space it is given. `label` is for screen readers |
+| `pane.draw(mut v, key, label, theme, guests, wrap)` | Fills the space it is given. `label` is for screen readers. `guests` are other people's cursors and selections: a `Guest { at, anchor, color, name }` each, where a name shows as a flag |
 | `pane.update(msg, mut clip, mut cmds, wrap)` | Returns `Reply`: `Quiet`, `Changed { change }`, `Undo` or `Redo` |
 | `pane.apply(changes)` | Changes from elsewhere (or undo). The cursor keeps its place and the lines on screen stay put |
 | `pane.reveal()` | Scrolls to the cursor. Call it after moving the cursor yourself, for example after undo |

@@ -105,7 +105,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
             v.button("add", "Add above (F3)", .AddAbove)
             v.button("remove", "Remove above (F4)", .RemoveAbove)
         }
-        s.pane.draw(mut v, "code", "Code editor", theme) { move m => Msg.Editor(m) }
+        s.pane.draw(mut v, "code", "Code editor", theme, []) { move m => Msg.Editor(m) }
     }
 }
 

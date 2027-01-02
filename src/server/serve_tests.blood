@@ -87,7 +87,8 @@ fn first_visit(port: u16, mut room: str) -> bool
     let .Some(s) = typed.edit(insert(text.len(), 0, "é")?)? else { return false }
     tell(mut ann, .Submit { file: file.id, edit: s })?
     let heard = next(mut bob)?
-    heard == .Some(.Edited { file: file.id, edit: core.Accepted { rev: 1, client: 0, seq: 0, edit: insert(text.len(), 0, "é")? } })
+    let expected = core.Accepted { rev: 1, client: 0, seq: 0, edit: insert(text.len(), 0, "é")? }
+    heard is .Some(.Edited { file: f, edit, .. }) && f == file.id && edit == expected
 }
 
 fn second_visit(port: u16, room: str) -> bool

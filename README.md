@@ -7,6 +7,7 @@
 ## Features
 
 - **Edit together.** Several people can type in the same file, even on the same line, and everyone ends up with the same text.
+- **See where the others are.** Everyone's cursor and selection shows in their own colour, with their name while they move.
 - **Your typing never waits.** Letters appear at once and are sent in the background.
 - **Survives a bad connection.** Keep typing while you are offline. The app reconnects by itself and sends each edit exactly once.
 - **Undo that is yours.** Undo takes back your own edits, never someone else's.
@@ -107,7 +108,7 @@ cd src
 blood test core store socket access server editor client app
 ```
 
-There are 234 tests. Besides ordinary ones, they include:
+There are 240 tests. Besides ordinary ones, they include:
 
 - **Random edits** from several people, checked for identical copies and lost text.
 - **Every ordering** of small editing sessions, run through the real app and server code with dropped connections and late messages.
@@ -118,7 +119,6 @@ There are 234 tests. Besides ordinary ones, they include:
 
 Samepage works, but it is young, and so is the language it is written in. Not there yet:
 
-- You cannot see where other people's cursors are.
 - Linux only.
 - No input methods for Japanese, Chinese and similar, though pasting such text works. Showing it needs fonts for it on your computer.
 - Screen readers have not been tried.
@@ -127,6 +127,8 @@ Samepage works, but it is young, and so is the language it is written in. Not th
 
 Samepage began as NoteFlow, a C++ and Qt project I started with a friend in our freshman year. This is a rewrite from scratch in [Blood](https://github.com/anomalyco/blood), a new programming language I wanted to try, built with the help of AI agents.
 
-## Fonts
+## Licence
+
+Samepage is under the [MIT licence](LICENSE).
 
 Code is set in [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono) and the interface in [Inter](https://github.com/rsms/inter). Both are under the SIL Open Font License, and the licences are in [assets/fonts](assets/fonts).

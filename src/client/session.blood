@@ -33,6 +33,16 @@ pub enum News {
     Problem { why: core.Refusal }
 }
 
+/// Someone else's cursor in an open file, in the text shown here.
+@derive(Eq, Show)
+pub struct Peer {
+    pub person: u64
+    pub name: str
+    pub spot: core.Spot
+    /// When it last moved by itself, rather than along with the text.
+    pub moved: u64
+}
+
 priv enum Goal { Create { room_name: str }, Join }
 
 @derive(Copy)
@@ -44,6 +54,11 @@ priv struct Open {
     history: core.History
     stage: Stage
     client: u64
+    peers: Vec<Peer> = []
+    /// Where our own cursor is, or `.None` while looking at another file.
+    mine: Option<core.Spot> = .None
+    /// Where the server thinks it is.
+    told: Option<core.Spot> = .None
 }
 
 pub struct Session {
@@ -63,10 +78,16 @@ pub struct Session {
     priv open: Map<u64, Open>
     priv out: Vec<Do>
     priv news: Vec<News>
+    /// Whether `point` is used at all.
+    priv points: bool
+    /// Our cursor is not sent again before this.
+    priv next_point: u64
 }
 
 priv const SECOND: u64 = 1_000_000_000
 priv const LONGEST_WAIT: u64 = 15
+/// Time between two messages about our cursor.
+priv const POINT_EVERY: u64 = SECOND / 20
 
 /// Joins the room with this ID.
 pub fn Session.join(room: str, password: str, name: str) -> Session { start(.Join, room, password, name) }
@@ -80,7 +101,7 @@ priv fn start(move goal: Goal, room: str, password: str, name: str) -> Session {
     Session {
         goal: move goal, room: room.clone(), password: std.Redacted.new(password.clone()), name: name.clone(),
         status: .Joining, failures: 0, ask_at: .None, room_name: "", people: 0,
-        files: [], messages: [], open: Map.new(), out: [.Connect], news: [],
+        files: [], messages: [], open: Map.new(), out: [.Connect], news: [], points: false, next_point: 0,
     }
 }
 
@@ -100,6 +121,9 @@ pub fn Session.text(s: Session, file: u64) -> Option<str> {
     let .Some(o) = s.open.get_view(file) else { return .None }
     match o.copy { .Some(c) => .Some(c.text().to_owned()), .None => .None }
 }
+
+/// Where others have their cursors in an open file.
+pub fn Session.peers(s: Session, file: u64) -> Vec<Peer> { if s.open.get_view(file) is .Some(o) { o.peers.clone() } else { [] } }
 
 /// Whether everything typed into the open files has reached the server.
 pub fn Session.is_saved(s: Session) -> bool {
@@ -124,6 +148,13 @@ pub fn Session.lost(mut s: Session, now: u64) {
     let wait = std.num.min(1u64 << std.num.min(s.failures, 10), LONGEST_WAIT)
     s.failures += 1
     s.status = .Offline { retry_at: now + wait * SECOND }
+    // Nobody can know where they are now.
+    for file in s.open.keys() { let _ = s.open.modify(file) { mut o => forget_spots(mut o) } }
+}
+
+priv fn forget_spots(mut o: Open) {
+    o.peers = []
+    o.told = .None
 }
 
 /// Call now and then, at least once a second while not online.
@@ -133,6 +164,43 @@ pub fn Session.tick(mut s: Session, now: u64) {
         s.out.push(.Connect)
     }
     if s.ask_at is .Some(at) && now >= at { s.ask() }
+    if s.points_at() is .Some(at) && now >= at { s.send_points(now) }
+}
+
+/// Says where our cursor is: in which file, and where in the text shown. Call it whenever that
+/// may have changed, and then `tick`.
+pub fn Session.point(mut s: Session, file: Option<u64>, spot: core.Spot) {
+    s.points = true
+    for f in s.open.keys() {
+        let _ = s.open.modify(f) { mut o => o.mine = if file == .Some(f) { .Some(spot) } else { Option<core.Spot>.None } }
+    }
+}
+
+/// When `tick` has to be called to tell others about our cursor, if it has to.
+pub fn Session.points_at(s: Session) -> Option<u64> {
+    if !s.points || !(s.status is .Online) { return .None }
+    for o in s.open.values_view() { if must_point(o) { return .Some(s.next_point) } }
+    .None
+}
+
+/// Only once everything typed is confirmed is our text one that the server knows. Until then our
+/// edits show others where we are.
+priv fn must_point(o: Open) -> bool {
+    o.stage is .Live && o.mine != o.told && (if o.copy is .Some(c) { c.is_saved() } else { false })
+}
+
+priv fn Session.send_points(mut s: Session, now: u64) {
+    for file in s.open.keys() {
+        let point: Option<core.Request> = .None
+        let _ = s.open.modify(file) { mut o =>
+            if must_point(o) && o.copy is .Some(c) {
+                point = .Some(.Point { file, rev: c.rev(), spot: o.mine })
+                o.told = o.mine
+            }
+        }
+        if point is .Some(p) { s.send(p) }
+    }
+    s.next_point = now + POINT_EVERY
 }
 
 pub fn Session.heard(mut s: Session, text: str, now: u64) {
@@ -159,7 +227,16 @@ pub fn Session.heard(mut s: Session, text: str, now: u64) {
             }
             s.submit(file, edit)
         },
-        .Edited { file, edit } => s.edited(file, edit),
+        .Edited { file, edit, by } => s.edited(file, edit, by, now),
+        .Pointed { file, person, name, spot } => {
+            let _ = s.open.modify(file) { mut o =>
+                if o.stage is .Live && o.copy is .Some(c) {
+                    let others = o.peers.filter { p => p.person != person }
+                    if spot is .Some(at) { others.push(Peer { person, name: name.clone(), spot: c.place(at), moved: now }) }
+                    o.peers = others
+                }
+            }
+        },
         .Refused { why } => s.refused(why, now),
     }
 }
@@ -260,6 +337,7 @@ priv fn Session.opened(mut s: Session, file: u64, client: u64, rev: u64, text: s
             o.copy = .Some(core.Replica.new(client, rev, text.clone()))
             o.history = core.History.new()
             o.client = client
+            forget_spots(mut o)
             o.stage = .Live
             ready = true
         }
@@ -268,14 +346,14 @@ priv fn Session.opened(mut s: Session, file: u64, client: u64, rev: u64, text: s
     if ready { s.news.push(.FileReady { file }) }
 }
 
-priv fn Session.edited(mut s: Session, file: u64, a: core.Accepted) {
+priv fn Session.edited(mut s: Session, file: u64, a: core.Accepted, by: u64, now: u64) {
     let got: Option<core.Received> = .None
     let live = false
     let _ = s.open.modify(file) { mut o =>
         // Before the file has arrived or been resumed, these belong to an older request.
         if o.stage is .Live && o.copy is .Some(_) {
             live = true
-            got = receive(mut o, a)
+            got = receive(mut o, a, by, now)
         }
     }
     if !live { return }
@@ -285,14 +363,26 @@ priv fn Session.edited(mut s: Session, file: u64, a: core.Accepted) {
 }
 
 /// `.None` if it does not fit our copy.
-priv fn receive(mut o: Open, a: core.Accepted) -> Option<core.Received> {
+priv fn receive(mut o: Open, a: core.Accepted, by: u64, now: u64) -> Option<core.Received> {
     let .Some(c) = o.copy.take() else { return .None }
     let got: Option<core.Received> = try c.receive(a)
-    o.copy = .Some(c)
     if got is .Some(g) {
+        for i in 0..o.peers.len() { o.peers[i].spot = g.show.carry(o.peers[i].spot) }
+        if o.told is .Some(t) { o.told = .Some(g.show.carry(t)) }
+        if a.edit.end() is .Some(end) {
+            let spot = c.place(end)
+            if a.client == o.client { o.told = .Some(spot) }
+            for i in 0..o.peers.len() {
+                if o.peers[i].person == by {
+                    o.peers[i].spot = spot
+                    o.peers[i].moved = now
+                }
+            }
+        }
         let kept: Option<()> = try o.history.others_did(g.show)
         if kept.is_none() { o.history = core.History.new() }
     }
+    o.copy = .Some(c)
     got
 }
 
@@ -310,6 +400,7 @@ priv fn Session.change(mut s: Session, file: u64, edit: core.Edit, new: bool) ->
                 let sent: Option<Option<core.Submission>> = try c.edit(edit)
                 if sent is .Some(e) {
                     done = true
+                    for i in 0..o.peers.len() { o.peers[i].spot = edit.carry(o.peers[i].spot) }
                     if new {
                         let kept: Option<()> = try o.history.did(edit, before)
                         if kept.is_none() { o.history = core.History.new() }

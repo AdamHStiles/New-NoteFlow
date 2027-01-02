@@ -22,6 +22,8 @@ here=$PWD
 (cd src && BLOOD_CC=clang blood build server/main.blood -o "../$out/samepage-server/samepage-server")
 cp "$wgpu/lib/libwgpu_native.so" "$out/samepage-app/"
 cp -r assets/fonts "$out/samepage-app/"
+cp LICENSE "$out/samepage-app/"
+cp LICENSE "$out/samepage-server/"
 cp deploy/README.md deploy/samepage.service deploy/Caddyfile "$out/samepage-server/"
 strip "$out/samepage-app/samepage" "$out/samepage-app/libwgpu_native.so" "$out/samepage-server/samepage-server"
 for p in samepage-app samepage-server; do tar -C "$out" --owner=0 --group=0 -czf "build/$p.tar.gz" "$p"; done

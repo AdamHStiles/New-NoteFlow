@@ -66,6 +66,14 @@ pub fn Replica.unconfirmed(r: Replica) -> Option<Submission> {
     .Some(Submission { client: r.client, seq: r.seq, base: r.rev, edit: edit.clone() })
 }
 
+/// Where a cursor in the server's text at our `rev` is in this copy.
+pub fn Replica.place(r: Replica, spot: Spot) -> Spot {
+    let out = spot
+    if r.sent is .Some(e) { out = e.carry(out) }
+    if r.waiting is .Some(e) { out = e.carry(out) }
+    out
+}
+
 /// Takes in the next accepted edit, which may be our own.
 pub fn Replica.receive(mut r: Replica, a: Accepted) -> Received fails { OutOfSync } {
     if a.rev != r.rev + 1 { fail OutOfSync {} }

@@ -18,9 +18,14 @@ priv fn round_trips(mut t: std.Tape) -> bool fails { InvalidEdit, std.json.Bad }
     let text = draw_text(mut t, 12)
     let edit = draw_edit(mut t, text)?
     let sent = Request.Submit { file: t.pick_any(), edit: Submission { client: t.pick_any(), seq: t.pick_any(), base: t.pick_any(), edit: edit.clone() } }
-    let heard = Notice.Edited { file: 1, edit: Accepted { rev: 2, client: t.pick_any(), seq: 3, edit } }
+    let heard = Notice.Edited { file: 1, edit: Accepted { rev: 2, client: t.pick_any(), seq: 3, edit }, by: t.pick_any() }
     let said = Notice.Chatted { message: Message { id: 1, sender: draw_text(mut t, 5), text: t.utf8(40), at_ms: 5 } }
+    let spot = if t.pick(2) == 0 { Option<Spot>.None } else { Option.Some(Spot { at: t.pick_any(), anchor: t.pick_any() }) }
+    let point = Request.Point { file: t.pick_any(), rev: t.pick_any(), spot }
+    let pointed = Notice.Pointed { file: 1, person: t.pick_any(), name: draw_text(mut t, 5), spot }
     std.json.decode<Request>(std.json.encode(sent))? == sent
+        && std.json.decode<Request>(std.json.encode(point))? == point
+        && std.json.decode<Notice>(std.json.encode(pointed))? == pointed
         && std.json.decode<Notice>(std.json.encode(heard))? == heard
         && std.json.decode<Notice>(std.json.encode(said))? == said
 }

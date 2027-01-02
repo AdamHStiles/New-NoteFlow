@@ -160,6 +160,21 @@ fn replace(text: str, at: u64, delete: u64, insert: str) -> core.Edit fails { co
     core.Edit.new(text.len(), [core.Splice { at, delete, insert: insert.clone() }])?
 }
 
+/// Puts this person's cursor somewhere, as their window does.
+fn World.point(mut w: World, i: u64, file: Option<u64>, at: u64, anchor: u64) needs { store.Store } {
+    w.users[i].session.point(file, core.Spot { at, anchor })
+    w.users[i].session.tick(w.now)
+    w.obey(i)
+}
+
+/// Where user `i` sees the others, as "name at-anchor" in order of name.
+fn World.sees(w: World, i: u64, file: u64) -> str {
+    let out: Vec<str> = []
+    for p in w.users[i].session.peers(file) { out.push("${p.name} ${p.spot.at}-${p.spot.anchor}") }
+    out.sort()
+    std.text.join(out, ", ")
+}
+
 /// A room with `count` people in it who all have one file open. Returns the file.
 fn World.fill(mut w: World, count: u64, text: str) -> u64 needs { store.Store, std.sys.Random } {
     let _ = w.add(Session.create("Team", "password", "p0"))

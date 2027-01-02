@@ -128,7 +128,7 @@ test "a message that makes no sense ends the connection, not the app" {
     s.heard("nonsense", 0)
     assert s.take_work() == [.Disconnect]
     for n in [core.Notice.FileResumed { file: 1 }, .FileOpened { file: 1, client: 1, rev: 0, text: "" },
-        .Edited { file: 1, edit: core.Accepted { rev: 9, client: 0, seq: 0, edit: core.Edit.unchanged(0) } }, .Refused { why: .OutOfSync { file: 1 } }] {
+        .Edited { file: 1, edit: core.Accepted { rev: 9, client: 0, seq: 0, edit: core.Edit.unchanged(0) }, by: 0 }, .Refused { why: .OutOfSync { file: 1 } }] {
         s.heard(std.json.encode(n), 0)
         assert s.take_work() == [] && s.take_news() == []
     }
@@ -154,7 +154,7 @@ priv fn play(mut t: std.Tape, mut seen: verify.ReachTracker) -> bool
     let file = w.fill(count, random_text(mut t, 6))
     for _ in 0..t.pick(80) {
         let i = t.pick(count)
-        match t.pick(14) {
+        match t.pick(16) {
             0 | 1 | 2 => if w.users[i].shown.lookup(file) is .Some(text) {
                 let _ = seen.sometimes("typed while away", !(w.status(i) is .Online))
                 let _ = w.type(i, file, random_edit(mut t, text)?)
@@ -173,6 +173,11 @@ priv fn play(mut t: std.Tape, mut seen: verify.ReachTracker) -> bool
                 let _ = seen.sometimes("lost the connection while joining", w.users[i].conn.is_some() && w.status(i) is .Joining)
                 w.cut(i)
             },
+            13 | 14 => if w.users[i].shown.lookup(file) is .Some(text) {
+                let looking: Option<u64> = if t.pick(5) == 0 { .None } else { .Some(file) }
+                w.point(i, looking, text.floor_char_boundary(t.pick(text.len() + 1)), text.floor_char_boundary(t.pick(text.len() + 1)))
+                let _ = seen.sometimes("pointed while typing was on its way", !w.users[i].session.is_saved() && w.status(i) is .Online)
+            },
             _ => {
                 w.now += t.pick(4) * SECOND
                 for k in 0..count {
@@ -182,7 +187,15 @@ priv fn play(mut t: std.Tape, mut seen: verify.ReachTracker) -> bool
             },
         }
         // The window always shows what the session has.
-        for u in w.users { if u.session.text(file) != u.shown.lookup(file) { return false } }
+        for u in w.users {
+            if u.session.text(file) != u.shown.lookup(file) { return false }
+            let text = u.shown.lookup(file) ?? ""
+            for p in u.session.peers(file) {
+                let _ = seen.sometimes("saw someone while away from being in step", !u.session.is_saved())
+                if p.spot.at > text.len() || p.spot.anchor > text.len() { return false }
+                if !text.is_char_boundary(p.spot.at) || !text.is_char_boundary(p.spot.anchor) { return false }
+            }
+        }
         if w.broken { return false }
     }
     w.settle()
@@ -191,12 +204,28 @@ priv fn play(mut t: std.Tape, mut seen: verify.ReachTracker) -> bool
         if !(u.session.status() is .Online) || !u.session.is_saved() || u.lost > 0 || !u.problems.is_empty() { return false }
         if u.shown.lookup(file) != .Some(saved.text().to_owned()) || u.session.people() != count { return false }
     }
+    // SEEN-1: once all is quiet, everyone is seen exactly where they are.
+    let text = saved.text().to_owned()
+    for i in 0..count { w.point(i, .None, 0, 0) }
+    w.settle()
+    for i in 0..count { if !w.sees(i, file).is_empty() { return false } }
+    let spots: Vec<u64> = []
+    for i in 0..count {
+        spots.push(text.floor_char_boundary(t.pick(text.len() + 1)))
+        w.point(i, .Some(file), spots[i], 0)
+    }
+    w.settle()
+    for i in 0..count {
+        let want: Vec<str> = []
+        for k in 0..count { if k != i { want.push("p$k ${spots[k]}-0") } }
+        if w.sees(i, file) != std.text.join(want, ", ") { return false }
+    }
     !w.broken
 }
 
-test "EDIT-1 SYNC-1 SYNC-2 random sessions end online, saved and in agreement" {
+test "EDIT-1 SEEN-1 SEEN-2 SYNC-1 SYNC-2 random sessions end online, saved and in agreement" {
     let seen = verify.ReachTracker.new()
-    for name in ["typed while away", "lost the connection with edits unsaved", "lost the connection while joining"] { seen.expect(.Sometimes, name) }
+    for name in ["typed while away", "lost the connection with edits unsaved", "lost the connection while joining", "pointed while typing was on its way", "saw someone while away from being in step"] { seen.expect(.Sometimes, name) }
     provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.MemFs, Switch, sql.sqlite.Open("/data/nf.db", .{}), store.Sqlite, Flaky } {
         verify.property(seed: 51, trials: 200) { mut t => play(mut t, mut seen) ?? false }
     }
@@ -235,13 +264,13 @@ test "SYNC-1 being online starts the waiting afresh, and older chat is kept" {
 
 test "SYNC-2 a file that no longer fits is fetched once, and what that loses is reported" {
     let s = online()
-    let ahead: core.Notice = .Edited { file: 1, edit: core.Accepted { rev: 9, client: 0, seq: 0, edit: core.Edit.unchanged(3) } }
+    let ahead: core.Notice = .Edited { file: 1, edit: core.Accepted { rev: 9, client: 0, seq: 0, edit: core.Edit.unchanged(3) }, by: 0 }
     s.told(ahead)
     assert s.take_work() == [.Send { text: std.json.encode(core.Request.OpenFile { file: 1 }) }]
     // Nothing more is asked or sent until it arrives, and the old text can still be typed in.
     s.told(ahead)
     s.told(.Refused { why: .OutOfSync { file: 1 } })
-    s.told(.Edited { file: 1, edit: core.Accepted { rev: 4, client: 0, seq: 0, edit: replace("abc", 0, 3, "")? } })
+    s.told(.Edited { file: 1, edit: core.Accepted { rev: 4, client: 0, seq: 0, edit: replace("abc", 0, 3, "")? }, by: 0 })
     assert s.edit(1, replace("abc", 3, 0, "d")?) && s.text(1) == .Some("abcd")
     assert s.take_work() == [] && s.take_news() == []
     s.told(.FileOpened { file: 1, client: 6, rev: 9, text: "new" })
@@ -261,4 +290,69 @@ test "SYNC-2 typing waits for the file to be resumed" {
     assert s.edit(1, replace("abc", 3, 0, "d")?) && s.take_work() == []
     s.told(.FileResumed { file: 1 })
     assert s.take_work().len() == 1
+}
+
+test "SEEN-1 SEEN-2 others' cursors follow their typing and ours, and go when they do" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.MemFs, Switch, sql.sqlite.Open("/data/nf.db", .{}), store.Sqlite, Flaky } {
+        let w = world()?
+        let file = w.fill(2, "abc")
+        w.point(0, .Some(file), 1, 3)
+        w.settle()
+        assert w.sees(1, file) == "p0 1-3" && w.sees(0, file) == ""
+        // Our own typing moves what we see of them at once, before the server knows.
+        assert w.type(1, file, replace("abc", 0, 0, "xx")?)
+        assert w.sees(1, file) == "p0 3-5"
+        w.settle()
+        // Theirs puts their cursor after it, past ours that is still on its way.
+        assert w.type(0, file, replace("xxabc", 5, 0, "!")?)
+        assert w.type(1, file, replace("xxabc", 0, 0, "y")?)
+        w.take_up(0)
+        w.serve()
+        w.take_down(1)
+        assert w.sees(1, file) == "p0 7-7" && w.users[1].shown.lookup(file) == .Some("yxxabc!")
+        w.settle()
+        // Looking at something else, and losing the connection.
+        w.point(0, .None, 0, 0)
+        w.settle()
+        assert w.sees(1, file) == ""
+        w.point(0, .Some(file), 2, 2)
+        w.settle()
+        assert w.sees(1, file) == "p0 2-2"
+        w.cut(1)
+        assert w.sees(1, file) == ""
+        w.settle()
+        assert w.sees(1, file) == "p0 2-2" && !w.broken
+    }
+}
+
+test "SEEN-1 a cursor on the move is not sent more than 20 times a second, and its last place always is" {
+    let s = online()
+    let sent: u64 = 0
+    for i in 0u64..100 {
+        s.point(.Some(1), core.Spot { at: i % 3, anchor: 0 })
+        s.tick(SECOND + i * SECOND / 100)
+        sent += s.take_work().len()
+    }
+    assert sent >= 15 && sent <= 20
+    s.point(.Some(1), core.Spot { at: 3, anchor: 3 })
+    s.tick(2 * SECOND - 1)
+    let _ = s.take_work()
+    s.point(.Some(1), core.Spot { at: 2, anchor: 2 })
+    let .Some(at) = s.points_at() else { assert false; return }
+    s.tick(at)
+    assert s.take_work() == [.Send { text: std.json.encode(core.Request.Point { file: 1, rev: 3, spot: .Some(core.Spot { at: 2, anchor: 2 }) }) }]
+    assert s.points_at() == .None
+    // Not while typing is unconfirmed, and not at all when offline.
+    assert s.edit(1, replace("abc", 0, 0, "x")?)
+    let _ = s.take_work()
+    s.point(.Some(1), core.Spot { at: 4, anchor: 4 })
+    assert s.points_at() == .None
+    // The confirmation puts us at 1, so being at 4 is news.
+    s.told(.Edited { file: 1, edit: core.Accepted { rev: 4, client: 5, seq: 1, edit: replace("abc", 0, 0, "x")? }, by: 7 })
+    assert s.points_at().is_some()
+    s.point(.Some(1), core.Spot { at: 1, anchor: 1 })
+    assert s.points_at() == .None
+    s.point(.Some(1), core.Spot { at: 4, anchor: 4 })
+    s.lost(0)
+    assert s.points_at() == .None
 }

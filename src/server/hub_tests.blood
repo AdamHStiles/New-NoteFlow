@@ -127,7 +127,9 @@ test "EDIT-5 someone who joins late gets the current text, saved or not" {
         // In the same batch, before the edit is on disk.
         d.hear(2, .OpenFile { file })
         d.run()
-        let (other, rev, text) = opened(d.take(2))
+        let got = d.take(2)
+        assert got.len() == 2 && got[1] == pointed(file, 1, 3, 3)
+        let (other, rev, text) = opened([got[0].clone()])
         assert rev == 1 && text == "aéb" && other != client && other != 0 && client != 0
         // Everyone leaves, so the next person gets it from the disk.
         d.hub.closed(1)
@@ -155,8 +157,8 @@ test "EDIT-4 bad edits are refused and clients cannot pass for each other" {
         // A good one reaches the other person without the author's client ID.
         let good = core.Submission { client: ann, seq: 1, base: 0, edit: insert(2, 0, "x")? }
         let accepted = core.Accepted { rev: 1, client: ann, seq: 1, edit: insert(2, 0, "x")? }
-        assert d.ask(1, .Submit { file, edit: good.clone() }) == [.Edited { file, edit: accepted.clone() }]
-        assert d.take(2) == [.Edited { file, edit: accepted.seen_by(bob) }]
+        assert d.ask(1, .Submit { file, edit: good.clone() }) == [.Edited { file, edit: accepted.clone(), by: 1 }]
+        assert d.take(2) == [.Edited { file, edit: accepted.seen_by(bob), by: 1 }, pointed(file, 1, 1, 1)]
         // Sent again, it changes nothing and tells nobody.
         assert d.ask(1, .Submit { file, edit: good }) == [] && d.take(2) == []
     }
@@ -224,10 +226,56 @@ test "SYNC-2 ROOM-2 coming back from far behind brings what was missed, unsaved 
         d.run()
         let first = core.Accepted { rev: 1, client: 0, seq: 0, edit: insert(0, 0, "a")? }
         let second = core.Accepted { rev: 2, client: 0, seq: 0, edit: insert(1, 1, "b")? }
-        assert d.take(2) == [.FileResumed { file }, .Edited { file, edit: first }, .Edited { file, edit: second }]
+        assert d.take(2) == [.FileResumed { file }, .Edited { file, edit: first, by: 0 }, .Edited { file, edit: second, by: 0 }, pointed(file, 1, 2, 2)]
         assert store.Store.load_file(room, file, 0)?.text() == "ab"
         // Ann still hears what Bob types.
         let typed = core.Submission { client: 77, seq: 1, base: 2, edit: insert(2, 2, "c")? }
-        assert d.ask(2, .Submit { file, edit: typed }).len() == 1 && d.take(1).len() == 2
+        assert d.ask(2, .Submit { file, edit: typed }).len() == 1 && d.take(1).len() == 3
+    }
+}
+
+fn pointed(file: u64, person: u64, at: u64, anchor: u64) -> core.Notice {
+    .Pointed { file, person, name: "p$person", spot: .Some(core.Spot { at, anchor }) }
+}
+
+fn gone(file: u64, person: u64) -> core.Notice { .Pointed { file, person, name: "p$person", spot: .None } }
+
+test "SEEN-1 SEEN-2 cursors reach those viewing the file, and nobody else" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.MemFs, Switch, sql.sqlite.Open("/data/nf.db", .{}), store.Sqlite, Flaky } {
+        let d = desk(4)?
+        let (_, file) = d.set_up(4, "h\u{e9}llo")
+        let (ann, _, _) = opened(d.ask(1, .OpenFile { file }))
+        let _ = opened(d.ask(2, .OpenFile { file }))
+        let at: fn(u64, u64, u64, u64) -> core.Request = { file, rev, at, anchor => .Point { file, rev, spot: .Some(core.Spot { at, anchor }) } }
+        assert d.ask(1, at(file, 0, 4, 6)) == [] && d.take(2) == [pointed(file, 1, 4, 6)] && d.take(4) == []
+        // Saying it again is no news. Nonsense is ignored or made to fit.
+        assert d.ask(1, at(file, 0, 4, 6)) == [] && d.ask(1, at(file, 9, 1, 1)) == [] && d.ask(1, at(99, 0, 1, 1)) == []
+        assert d.take(2) == []
+        assert d.ask(1, at(file, 0, 2, std.u64.MAX)) == [] && d.take(2) == [pointed(file, 1, 1, 6)]
+        // Someone who is in the room but has not opened the file cannot point into it.
+        assert d.ask(4, at(file, 0, 1, 1)) == [] && d.take(1) == [] && d.take(2) == []
+
+        // Typing moves the typist's cursor and carries the others along, with no message for it.
+        let _ = d.ask(2, at(file, 0, 6, 6))
+        assert d.take(1) == [pointed(file, 2, 6, 6)]
+        let typed = core.Submission { client: ann, seq: 1, base: 0, edit: insert(6, 0, "xy")? }
+        assert d.ask(1, .Submit { file, edit: typed }).len() == 1
+        let heard = d.take(2)
+        assert heard.len() == 1 && heard[0] is .Edited { by: 1, .. }
+        // Bob points before hearing of it, so it is moved for him.
+        let _ = d.ask(2, at(file, 0, 3, 3))
+        assert d.take(1) == [pointed(file, 2, 5, 5)]
+
+        // A newcomer is told where everyone is, and leaving in any way takes a cursor away.
+        let late = d.ask(3, .OpenFile { file })
+        assert late.len() == 3 && late[0] is .FileOpened { .. } && late[1] == pointed(file, 1, 2, 2) && late[2] == pointed(file, 2, 5, 5)
+        let _ = d.ask(1, .Point { file, rev: 1, spot: .None })
+        assert d.take(2) == [gone(file, 1)] && d.take(3) == [gone(file, 1)]
+        d.hub.closed(2)
+        d.run()
+        assert d.take(3).contains(gone(file, 2))
+        let _ = d.ask(3, at(file, 1, 1, 1))
+        let _ = d.ask(3, .CloseFile { file })
+        assert d.take(1).contains(gone(file, 3))
     }
 }

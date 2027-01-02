@@ -43,6 +43,8 @@ priv enum Asking { Create { name: str }, Join { room: str, name: str } }
 priv struct OpenFile {
     doc: core.Document
     viewers: Vec<u64>
+    /// The viewers' cursors in `doc`, as far as they are known.
+    spots: Map<u64, core.Spot>
     /// The revision of the newest snapshot, or an older one.
     snapshot: u64
 }
@@ -181,6 +183,7 @@ priv fn Hub.handle(mut h: Hub, conn: u64, r: core.Request, now: Now) needs { sto
             let rev = h.files.values_view()[i].doc.rev()
             let text = h.files.values_view()[i].doc.text().to_owned()
             h.tell(conn, core.Notice.FileOpened { file, client, rev, text })
+            h.tell_spots(conn, file)
         },
         .ResumeFile { file, client, rev } => {
             // 0 is what other people's edits are marked with.
@@ -191,10 +194,12 @@ priv fn Hub.handle(mut h: Hub, conn: u64, r: core.Request, now: Now) needs { sto
             let .Some(missed) = missed else { h.close_file(conn, file); fail .OutOfSync { file } }
             h.view_file(conn, file, client)
             h.tell(conn, core.Notice.FileResumed { file })
-            for edit in missed { h.tell(conn, core.Notice.Edited { file, edit: edit.seen_by(client) }) }
+            for edit in missed { h.tell(conn, core.Notice.Edited { file, edit: edit.seen_by(client), by: 0 }) }
+            h.tell_spots(conn, file)
         },
         .CloseFile { file } => h.close_file(conn, file),
         .Submit { file, edit } => h.submit(conn, file, edit)?,
+        .Point { file, rev, spot } => h.point(conn, file, rev, spot),
     }
 }
 
@@ -211,6 +216,7 @@ priv fn Hub.submit(mut h: Hub, conn: u64, file: u64, s: core.Submission) fails {
     let accepted: Option<core.Accepted> = .None
     let viewers: Vec<u64> = []
     let ok = false
+    let appeared: Option<core.Spot> = .None
     let _ = h.files.modify(file) { mut f =>
         // Shrinking is always allowed. `removed` cannot exceed the length of the edit's own text.
         if added <= removed || f.doc.text().len() + (added - removed) <= core.MAX_FILE {
@@ -219,17 +225,74 @@ priv fn Hub.submit(mut h: Hub, conn: u64, file: u64, s: core.Submission) fails {
                 ok = true
                 accepted = a.clone()
                 viewers = f.viewers.clone()
+                if a is .Some(new) { appeared = move_spots(mut f, conn, new.edit) }
             }
         }
     }
     if !ok { fail .OutOfSync { file } }
     let .Some(a) = accepted else { return }
     h.unsaved.push(store.FileEdit { file, edit: a.clone() })
-    let others = std.json.encode(core.Notice.Edited { file, edit: a.seen_by(0) })
+    let others = std.json.encode(core.Notice.Edited { file, edit: a.seen_by(0), by: conn })
     for v in viewers {
         let _ = h.told.insert(v)
-        if v == conn { h.tell(v, core.Notice.Edited { file, edit: a.clone() }) }
+        if v == conn { h.tell(v, core.Notice.Edited { file, edit: a.clone(), by: conn }) }
         else { h.out.push(.Send { conn: v, text: others.clone() }) }
+    }
+    if appeared.is_some() { h.tell_spot(conn, file, appeared) }
+}
+
+/// Moves the cursors in a file along with an edit. Returns the author's, if nobody knew it yet.
+priv fn move_spots(mut f: OpenFile, author: u64, edit: core.Edit) -> Option<core.Spot> {
+    for conn in f.spots.keys() { let _ = f.spots.modify(conn) { mut s => s = edit.carry(s) } }
+    let .Some(end) = edit.end() else { return .None }
+    let known = f.spots.contains(author)
+    f.spots.insert(author, end)
+    if known { .None } else { .Some(end) }
+}
+
+/// Takes in where someone's cursor is. What makes no sense is ignored: it can come from just
+/// before a file was closed, and nothing depends on it.
+priv fn Hub.point(mut h: Hub, conn: u64, file: u64, rev: u64, spot: Option<core.Spot>) {
+    let now: Option<core.Spot> = .None
+    let changed = false
+    let _ = h.files.modify(file) { mut f =>
+        if f.viewers.contains(conn) {
+            if spot is .Some(s) {
+                let missed: Option<Vec<core.Accepted>> = try f.doc.since(rev)
+                if missed is .Some(edits) {
+                    let at = s
+                    for a in edits { at = a.edit.carry(at) }
+                    now = .Some(core.Spot { at: fit(f.doc, at.at), anchor: fit(f.doc, at.anchor) })
+                    changed = f.spots.lookup(conn) != now
+                    if now is .Some(n) { f.spots.insert(conn, n) }
+                }
+            } else {
+                changed = f.spots.remove(conn).is_some()
+            }
+        }
+    }
+    if changed { h.tell_spot(conn, file, now) }
+}
+
+priv fn fit(doc: core.Document, at: u64) -> u64 { doc.text().floor_char_boundary(std.num.min(at, doc.text().len())) }
+
+/// Tells everyone else viewing a file where this person's cursor is.
+priv fn Hub.tell_spot(mut h: Hub, conn: u64, file: u64, spot: Option<core.Spot>) {
+    let .Some(f) = h.files.get_view(file) else { return }
+    let viewers = f.viewers.clone()
+    let name = if h.people.get_view(conn) is .Some(p) { p.name.clone() } else { "" }
+    let text = std.json.encode(core.Notice.Pointed { file, person: conn, name, spot })
+    for v in viewers { if v != conn { h.out.push(.Send { conn: v, text: text.clone() }) } }
+}
+
+/// Tells someone new where the others' cursors are.
+priv fn Hub.tell_spots(mut h: Hub, conn: u64, file: u64) {
+    let .Some(f) = h.files.get_view(file) else { return }
+    let spots = f.spots.clone()
+    for person in spots.keys() {
+        if person == conn { continue }
+        let name = if h.people.get_view(person) is .Some(p) { p.name.clone() } else { "" }
+        h.tell(conn, core.Notice.Pointed { file, person, name, spot: spots.lookup(person) })
     }
 }
 
@@ -288,12 +351,14 @@ priv fn Hub.open(mut h: Hub, conn: u64, file: u64, since: u64) needs { store.Sto
     for f in trouble(try store.Store.files(room))? { if f.id == file { known = true } }
     if !known { fail .NoSuchFile }
     let viewers: Vec<u64> = []
+    let spots: Map<u64, core.Spot> = Map.new()
     if h.files.get_view(file) is .Some(f) {
         if since >= f.doc.first() { return }
         viewers = f.viewers.clone()
+        spots = f.spots.clone()
     }
     let doc = trouble(try store.Store.load_file(room, file, since))?
-    h.files.insert(file, OpenFile { snapshot: doc.first(), doc, viewers })
+    h.files.insert(file, OpenFile { snapshot: doc.first(), doc, viewers, spots })
 }
 
 priv fn Hub.view_file(mut h: Hub, conn: u64, file: u64, client: u64) {
@@ -302,6 +367,7 @@ priv fn Hub.view_file(mut h: Hub, conn: u64, file: u64, client: u64) {
 }
 
 priv fn Hub.close_file(mut h: Hub, conn: u64, file: u64) needs { store.Store } {
+    h.point(conn, file, 0, .None)
     let _ = h.people.modify(conn) { mut p => { let _ = p.clients.remove(file) } }
     let empty = false
     let _ = h.files.modify(file) { mut f =>

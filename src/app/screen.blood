@@ -218,7 +218,7 @@ priv fn App.code_area(a: App, visit: Visit, look: Look, mut v: ui.View<Msg>) {
         rule(look, mut v, "under", true)
     }
     if visit.shown is .Some(file) && visit.panes.get_view(file) is .Some(pane) {
-        pane.draw(mut v, "code$file", visit.file_name(file), code_theme(a.light)) { move msg => Msg.Code { file, msg } }
+        pane.draw(mut v, "code$file", visit.file_name(file), code_theme(a.light), a.guests(visit, file)) { move msg => Msg.Code { file, msg } }
         return
     }
     let sheet = v.style(ui.Style { bg: .Some(look.p.sheet) })
@@ -230,6 +230,16 @@ priv fn App.code_area(a: App, visit: Visit, look: Look, mut v: ui.View<Msg>) {
             v.text("how", "Choose a file on the left, or add one from this computer.", look.faded)
         }
     }
+}
+
+/// The others in a file. Their names show for a moment after they move, so as not to cover the code.
+fn App.guests(a: App, visit: Visit, file: u64) -> Vec<editor.Guest> {
+    let out: Vec<editor.Guest> = []
+    for p in visit.session.peers(file) {
+        let name = if a.now < p.moved + NAMES_SHOW { p.name.clone() } else { "" }
+        out.push(editor.Guest { at: p.spot.at, anchor: p.spot.anchor, color: person_color(a.light, p.name), name })
+    }
+    out
 }
 
 priv fn tab(look: Look, mut v: ui.View<Msg>, file: u64, name: str, shown: bool) {
@@ -293,11 +303,8 @@ priv fn App.chat(a: App, visit: Visit, look: Look, mut v: ui.View<Msg>) {
 
 /// A circle with the first letter of a name, in a colour that stays the same for that name.
 priv fn badge(mut v: ui.View<Msg>, light: bool, name: str) {
-    let sum: u64 = 7
-    for i in 0..name.len() { sum = (sum * 31 + name.byte(i).to_u64()) % 1_000_003 }
-    let colors: [u32; 6] = [0xb4562f, 0x2b6e73, 0x56732a, 0x9a3a5c, 0x2f5d94, 0x8a5a14]
     let first = if name.is_empty() { "" } else { name[0..std.text.decode_char(name, 0).len].clone() }
-    let circle = v.style(ui.Style { bg: .Some(rgb(colors[sum / 64 % 6])), corners: .Circle })
+    let circle = v.style(ui.Style { bg: .Some(person_color(light, name)), corners: .Circle })
     let letter = v.style(ui.Style { color: .Some(ui.Color.srgb(255, 255, 255, 1.0)), font: ui.Font.sized(11.5, STRONG) })
     v.col("badge", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: circle }) { mut v => v.text("letter", first, letter) }
 }
