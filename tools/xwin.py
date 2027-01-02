@@ -114,9 +114,9 @@ def main():
         x, y, width, height, count = map(int, args)
         def look():
             i = X.XGetImage(d, w, x, y, width, height, 0xFFFFFFFF, 2).contents
-            pixels = C.string_at(i.data, i.bpl * i.h)
+            image = Image.frombytes("RGB", (i.w, i.h), C.string_at(i.data, i.bpl * i.h), "raw", "BGRX", i.bpl).convert("L")
             X.XDestroyImage(C.byref(i))
-            return Image.frombytes("RGB", (i.w, i.h), pixels, "raw", "BGRX", i.bpl).convert("L")
+            return image
         code, times = X.XKeysymToKeycode(d, ord("m")), []
         for _ in range(count):
             before, start = look(), time.monotonic()
