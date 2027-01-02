@@ -252,7 +252,7 @@ test "a message larger than the network takes at once goes on as soon as there i
 }
 
 /// Serves until a message has arrived, or for 20 seconds, and returns how long it was.
-fn length_of_first(ports: std.sync.Channel<u16>) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, socket.PeerLookup } {
+fn length_of_first(ports: std.sync.Channel<u16>) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, socket.PeerLookup } {
     defer ports.close()
     let got: Option<u64> = try {
         let server = socket.Server.bind(std.sys.SocketAddr.localhost(0), socket.Config { max_message_bytes: 33_000_000 })?
